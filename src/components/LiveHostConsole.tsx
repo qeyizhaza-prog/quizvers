@@ -1,0 +1,831 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  ExternalLink,
+  Flag,
+  Monitor,
+  Pause,
+  Play,
+  QrCode,
+  SkipForward,
+  Trophy,
+  Users,
+} from 'lucide-react';
+import type {
+  AnswerStyle,
+  GameMode,
+  GameSession,
+  PlanEntitlements,
+  Quiz,
+  TeamAggregation,
+} from '../types/quizverse';
+import { apiFetch, buildWsUrl, getHostAuthToken, OPTION_VISUALS } from '../lib/api';
+
+interface LiveHostState {
+  sessionId: string;
+  pin: string;
+  quizTitle: string;
+  mode: GameMode;
+  teamAggregation: TeamAggregation;
+  answerStyle: AnswerStyle;
+  status: GameSession['status'];
+  stateVersion: number;
+  serverNow: number;
+  currentQuestionIndex: number;
+  totalQuestions: number;
+  questionStartedAt?: number;
+  questionDeadlineAt?: number;
+  pausedRemainingMs?: number;
+  leaderboardTopN: number;
+  showLeaderboardOnDisplay: boolean;
+  participantCount: number;
+  connectedCount: number;
+  answeredCount: number;
+  teams: GameSession['teams'];
+  question: {
+    id: string;
+    text: string;
+    durationSec: number;
+    basePoints: number;
+    maxSpeedBonus: number;
+    options: Array<{ id: string; text: string }>;
+  } | null;
+  correctOptionId?: string;
+  answerDistribution?: Record<string, number>;
+  leaderboard: Array<{
+    rank: number;
+    participantId: string;
+    nickname: string;
+    teamName?: string;
+    teamColor?: string;
+    score: number;
+    correctCount: number;
+    streak: number;
+    connected: boolean;
+  }>;
+  teamLeaderboard: Array<{
+    rank: number;
+    teamId: string;
+    name: string;
+    color: string;
+    memberCount: number;
+    displayScore: number;
+  }>;
+  participants?: GameSession['participants'];
+  events?: GameSession['events'];
+}
+
+interface SessionSummaryItem {
+  id: string;
+  pin: string;
+  quizTitle: string;
+  mode: GameMode;
+  status: GameSession['status'];
+  participantCount: number;
+  connectedCount: number;
+  createdAt: string;
+}
+
+interface LiveHostConsoleProps {
+  quizzes: Quiz[];
+  entitlements: PlanEntitlements;
+  preselectedQuizId?: string;
+  onOpenPresentation: (pin: string) => void;
+}
+
+export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
+  quizzes,
+  entitlements,
+  preselectedQuizId,
+  onOpenPresentation,
+}) => {
+  const [sessions, setSessions] = useState<SessionSummaryItem[]>([]);
+  const [activeState, setActiveState] = useState<LiveHostState | null>(null);
+  const [qrData, setQrData] = useState<{ joinUrl: string; svg: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  // Setup Form State
+  const [quizId, setQuizId] = useState(preselectedQuizId || quizzes[0]?.id || '');
+  const [mode, setMode] = useState<GameMode>('individual');
+  const [teamAggregation, setTeamAggregation] = useState<TeamAggregation>('average');
+  const [answerStyle, setAnswerStyle] = useState<AnswerStyle>('abcd');
+  const [leaderboardTopN, setLeaderboardTopN] = useState(10);
+  const [teamNamesText, setTeamNamesText] = useState('Tim Merah, Tim Biru, Tim Emas, Tim Hijau');
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Countdown tick
+  const [remainingSec, setRemainingSec] = useState<number>(0);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const loadSessions = async () => {
+    try {
+      const res = await apiFetch<{ sessions: SessionSummaryItem[] }>('/api/games');
+      setSessions(res.sessions);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    loadSessions();
+  }, []);
+
+  useEffect(() => {
+    if (preselectedQuizId) setQuizId(preselectedQuizId);
+  }, [preselectedQuizId]);
+
+  // Connect Host WebSocket when activeState.pin is set
+  useEffect(() => {
+    if (!activeState?.pin) return;
+    const token = getHostAuthToken() || '';
+    const ws = new WebSocket(
+      buildWsUrl({ pin: activeState.pin, channel: 'host', hostToken: token })
+    );
+    wsRef.current = ws;
+
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === 'state' && msg.payload) {
+          setActiveState((prev) =>
+            !prev || msg.payload.stateVersion >= prev.stateVersion ? msg.payload : prev
+          );
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    return () => {
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [activeState?.pin]);
+
+  // Fetch QR SVG when activeState.pin changes
+  useEffect(() => {
+    if (!activeState?.pin) {
+      setQrData(null);
+      return;
+    }
+    apiFetch<{ joinUrl: string; svg: string }>(`/api/games/qr/${activeState.pin}`)
+      .then(setQrData)
+      .catch(() => {});
+  }, [activeState?.pin]);
+
+  // Server-deadline live timer ticker
+  useEffect(() => {
+    if (!activeState) return;
+    const updateTimer = () => {
+      if (activeState.status === 'paused' && typeof activeState.pausedRemainingMs === 'number') {
+        setRemainingSec(Math.ceil(activeState.pausedRemainingMs / 1000));
+        return;
+      }
+      if (activeState.status === 'question' && activeState.questionDeadlineAt) {
+        const ms = Math.max(0, activeState.questionDeadlineAt - Date.now());
+        setRemainingSec(Math.ceil(ms / 1000));
+      } else {
+        setRemainingSec(0);
+      }
+    };
+    updateTimer();
+    const id = setInterval(updateTimer, 200);
+    return () => clearInterval(id);
+  }, [activeState?.status, activeState?.questionDeadlineAt, activeState?.pausedRemainingMs]);
+
+  const handleCreateSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quizId) {
+      setError('Pilih kuis terlebih dahulu.');
+      return;
+    }
+    setCreating(true);
+    setError(null);
+    try {
+      const teamNames = teamNamesText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await apiFetch<{ session: LiveHostState }>('/api/games', {
+        method: 'POST',
+        body: JSON.stringify({
+          quizId,
+          mode,
+          teamAggregation,
+          answerStyle,
+          leaderboardTopN,
+          teamNames,
+        }),
+      });
+      setActiveState(res.session);
+      loadSessions();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal membuat sesi game.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const openExistingSession = async (sessionId: string) => {
+    setError(null);
+    try {
+      const res = await apiFetch<{ state: LiveHostState }>(`/api/games/${sessionId}/host-state`);
+      setActiveState(res.state);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal membuka sesi.');
+    }
+  };
+
+  const sendCommand = async (action: 'start' | 'reveal' | 'leaderboard' | 'next' | 'pause' | 'resume' | 'finish') => {
+    if (!activeState) return;
+    setError(null);
+    try {
+      const res = await apiFetch<{ state: LiveHostState }>(
+        `/api/games/${activeState.sessionId}/${action}`,
+        { method: 'POST' }
+      );
+      setActiveState(res.state);
+      loadSessions();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengirim perintah.');
+    }
+  };
+
+  const updateDisplayConfig = async (patch: {
+    leaderboardTopN?: number;
+    showLeaderboardOnDisplay?: boolean;
+  }) => {
+    if (!activeState) return;
+    try {
+      const res = await apiFetch<{ state: LiveHostState }>(
+        `/api/games/${activeState.sessionId}/display-settings`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }
+      );
+      setActiveState(res.state);
+    } catch {
+      // ignore
+    }
+  };
+
+  const copyJoinUrl = () => {
+    if (!qrData?.joinUrl) return;
+    navigator.clipboard.writeText(qrData.joinUrl);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  if (activeState) {
+    return (
+      <div className="space-y-6">
+        {/* Console Header */}
+        <div className="bg-slate-950 text-white rounded-2xl p-6 border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+              <span>Live Host Console</span>
+              <span aria-hidden="true">·</span>
+              <span className="capitalize">{activeState.mode} Mode</span>
+              <span aria-hidden="true">·</span>
+              <span>Status: {activeState.status}</span>
+            </div>
+            <h1 className="font-display text-2xl font-bold tracking-tight">
+              {activeState.quizTitle}
+            </h1>
+            <div className="flex flex-wrap items-center gap-4 pt-1">
+              <div className="font-mono text-2xl font-bold tracking-widest text-blue-400 tabular-nums">
+                PIN {activeState.pin}
+              </div>
+              <button
+                type="button"
+                onClick={copyJoinUrl}
+                className="px-3 py-1.5 text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? 'Link Disalin' : 'Salin Link Join'}
+              </button>
+              <a
+                href={`/?pin=${activeState.pin}`}
+                target="_blank"
+                rel="noreferrer"
+                className="px-3 py-1.5 text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg inline-flex items-center gap-1.5"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Buka Tab Player
+              </a>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onOpenPresentation(activeState.pin)}
+              className="px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+            >
+              <Monitor className="w-4 h-4" />
+              Layar Presentasi
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveState(null)}
+              className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
+            >
+              Daftar Sesi
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div role="alert" className="p-3.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+            {error}
+          </div>
+        )}
+
+        {/* Primary Game Flow Controls */}
+        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {activeState.status === 'waiting' && (
+              <button
+                type="button"
+                onClick={() => sendCommand('start')}
+                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Play className="w-4 h-4" />
+                Mulai Game
+              </button>
+            )}
+            {(activeState.status === 'question' || activeState.status === 'paused') && (
+              <button
+                type="button"
+                onClick={() => sendCommand('reveal')}
+                className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Eye className="w-4 h-4" />
+                Buka Jawaban (Reveal)
+              </button>
+            )}
+            {activeState.status === 'question' && (
+              <button
+                type="button"
+                onClick={() => sendCommand('pause')}
+                className="px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Pause className="w-4 h-4" />
+                Jeda
+              </button>
+            )}
+            {activeState.status === 'paused' && (
+              <button
+                type="button"
+                onClick={() => sendCommand('resume')}
+                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Play className="w-4 h-4" />
+                Lanjutkan
+              </button>
+            )}
+            {activeState.status === 'reveal' && (
+              <button
+                type="button"
+                onClick={() => sendCommand('leaderboard')}
+                className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Trophy className="w-4 h-4" />
+                Tampilkan Leaderboard
+              </button>
+            )}
+            {(activeState.status === 'reveal' || activeState.status === 'leaderboard') && (
+              <button
+                type="button"
+                onClick={() => sendCommand('next')}
+                className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+              >
+                <SkipForward className="w-4 h-4" />
+                {activeState.currentQuestionIndex + 1 >= activeState.totalQuestions
+                  ? 'Finalisasi Podium'
+                  : 'Soal Berikutnya'}
+              </button>
+            )}
+            {activeState.status !== 'finished' && activeState.status !== 'waiting' && (
+              <button
+                type="button"
+                onClick={() => sendCommand('finish')}
+                className="px-3.5 py-2.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Flag className="w-3.5 h-3.5" />
+                Akhiri Sesi
+              </button>
+            )}
+          </div>
+
+          {/* Finalist / Leaderboard Controls */}
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <label className="flex items-center gap-2 text-slate-700 font-medium">
+              <span>Top N Display:</span>
+              <select
+                value={activeState.leaderboardTopN}
+                onChange={(e) => updateDisplayConfig({ leaderboardTopN: Number(e.target.value) })}
+                className="px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-md font-mono"
+              >
+                <option value={3}>Top 3</option>
+                <option value={5}>Top 5</option>
+                <option value={10}>Top 10</option>
+                <option value={20}>Top 20</option>
+                <option value={500}>All</option>
+              </select>
+            </label>
+
+            <button
+              type="button"
+              onClick={() =>
+                updateDisplayConfig({
+                  showLeaderboardOnDisplay: !activeState.showLeaderboardOnDisplay,
+                })
+              }
+              className="px-3 py-1.5 border border-slate-300 rounded-md inline-flex items-center gap-1.5 text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              {activeState.showLeaderboardOnDisplay ? (
+                <>
+                  <Eye className="w-3.5 h-3.5 text-emerald-600" />
+                  Leaderboard Terlihat
+                </>
+              ) : (
+                <>
+                  <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                  Leaderboard Disembunyikan
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Main 3-Column Telemetry & Stage */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Active Question / QR Stage */}
+          <div className="lg:col-span-7 space-y-6">
+            {activeState.status === 'waiting' && qrData ? (
+              <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row items-center gap-6">
+                <div
+                  className="p-3 bg-white border border-slate-200 rounded-xl shrink-0"
+                  dangerouslySetInnerHTML={{ __html: qrData.svg }}
+                />
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-blue-600">
+                    <QrCode className="w-4 h-4" />
+                    <span>Waiting Room Terbuka</span>
+                  </div>
+                  <h2 className="font-display text-xl font-bold text-slate-950">
+                    Peserta dapat memindai QR atau memasukkan PIN {activeState.pin}
+                  </h2>
+                  <p className="text-xs text-slate-600">
+                    Batas kapasitas paket saat ini: {entitlements.maxParticipantsPerGame} peserta.
+                    Klik &quot;Mulai Game&quot; setelah peserta bergabung.
+                  </p>
+                </div>
+              </div>
+            ) : activeState.question ? (
+              <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-mono font-bold text-slate-500 tabular-nums">
+                    SOAL {activeState.currentQuestionIndex + 1} / {activeState.totalQuestions}
+                  </span>
+                  <div className="flex items-center gap-4 font-mono tabular-nums">
+                    <span className="text-slate-600">
+                      Dijawab: {activeState.answeredCount} / {activeState.participantCount}
+                    </span>
+                    <span
+                      className={`font-bold px-2.5 py-1 rounded ${
+                        remainingSec <= 5 && activeState.status === 'question'
+                          ? 'bg-rose-100 text-rose-700'
+                          : 'bg-slate-100 text-slate-900'
+                      }`}
+                    >
+                      {remainingSec}s
+                    </span>
+                  </div>
+                </div>
+
+                <h2 className="font-display text-xl font-bold text-slate-950">
+                  {activeState.question.text}
+                </h2>
+
+                <div className="space-y-2.5">
+                  {activeState.question.options.map((opt, idx) => {
+                    const isCorrect = activeState.correctOptionId === opt.id;
+                    const count = activeState.answerDistribution?.[opt.id] ?? 0;
+                    const pct =
+                      activeState.answeredCount > 0
+                        ? Math.round((count / activeState.answeredCount) * 100)
+                        : 0;
+                    return (
+                      <div
+                        key={opt.id}
+                        className={`p-3 rounded-lg border ${
+                          isCorrect ? 'border-emerald-400 bg-emerald-50/50' : 'border-slate-200 bg-slate-50/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-sm">
+                          <span className="font-medium text-slate-900">
+                            <span className="font-mono font-bold mr-2">
+                              {OPTION_VISUALS[idx % OPTION_VISUALS.length].letter}.
+                            </span>
+                            {opt.text}
+                          </span>
+                          <span className="font-mono text-xs text-slate-600 tabular-nums">
+                            {count} ({pct}%)
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {/* Live Leaderboard */}
+            <div className="bg-white border border-slate-200 rounded-xl p-6">
+              <h3 className="font-display text-lg font-bold text-slate-950 mb-4">
+                Klasemen Langsung ({activeState.leaderboard.length})
+              </h3>
+              {activeState.teamLeaderboard.length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
+                  {activeState.teamLeaderboard.map((team) => (
+                    <div key={team.teamId} className="p-3 rounded-lg border border-slate-200 bg-slate-50">
+                      <p className="text-xs font-semibold text-slate-900 truncate">{team.name}</p>
+                      <p className="font-mono text-lg font-bold text-slate-950 tabular-nums mt-1">
+                        {team.displayScore.toLocaleString()}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {team.memberCount} anggota · {activeState.teamAggregation}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {activeState.leaderboard.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4">Belum ada peserta bergabung.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-left text-xs text-slate-500">
+                        <th className="py-2 pr-3">#</th>
+                        <th className="py-2 pr-3">Nickname</th>
+                        <th className="py-2 pr-3 text-right">Benar</th>
+                        <th className="py-2 text-right">Skor</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {activeState.leaderboard.map((entry) => (
+                        <tr key={entry.participantId}>
+                          <td className="py-2.5 pr-3 font-mono text-xs text-slate-500 tabular-nums">
+                            {entry.rank}
+                          </td>
+                          <td className="py-2.5 pr-3 font-medium text-slate-900">
+                            {entry.nickname}
+                            {entry.teamName && (
+                              <span className="text-xs text-slate-500 ml-2">· {entry.teamName}</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 pr-3 text-right font-mono text-xs tabular-nums">
+                            {entry.correctCount}
+                          </td>
+                          <td className="py-2.5 text-right font-mono font-bold text-slate-950 tabular-nums">
+                            {entry.score.toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Participants & Audit Events */}
+          <div className="lg:col-span-5 space-y-6">
+            <div className="bg-white border border-slate-200 rounded-xl p-6">
+              <div className="flex items-center justify-between mb-4">
+                <h3 className="font-display text-base font-bold text-slate-950 flex items-center gap-2">
+                  <Users className="w-4 h-4 text-blue-600" />
+                  Peserta ({activeState.connectedCount} aktif / {activeState.participantCount} total)
+                </h3>
+              </div>
+              <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
+                {(activeState.participants || []).length === 0 ? (
+                  <p className="text-xs text-slate-500 py-4">Menunggu peserta masuk...</p>
+                ) : (
+                  (activeState.participants || []).map((p) => (
+                    <div key={p.id} className="py-2.5 flex items-center justify-between text-xs">
+                      <div>
+                        <span className="font-semibold text-slate-900">{p.nickname}</span>
+                        {p.reconnectCount > 0 && (
+                          <span className="ml-2 text-blue-600 font-mono">
+                            (reconnect {p.reconnectCount}x)
+                          </span>
+                        )}
+                      </div>
+                      <span className={p.connected ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+                        {p.connected ? 'Terhubung' : 'Terputus'}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-6">
+              <h3 className="font-display text-base font-bold text-slate-950 mb-3">
+                Log State & Event Server
+              </h3>
+              <div className="max-h-56 overflow-y-auto space-y-2 text-xs">
+                {(activeState.events || []).map((ev) => (
+                  <div key={ev.id} className="pb-2 border-b border-slate-100 flex justify-between gap-2">
+                    <div>
+                      <span className="font-mono font-semibold text-slate-800">{ev.type}</span>
+                      <p className="text-slate-600">{ev.actor} — {ev.detail}</p>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-400 shrink-0 tabular-nums">
+                      {new Date(ev.timestamp).toLocaleTimeString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-8">
+      <div className="pb-5 border-b border-slate-200">
+        <h1 className="font-display text-2xl font-bold text-slate-950">Live Games & Setup</h1>
+        <p className="text-sm text-slate-600 mt-1">
+          Buat room kompetisi baru (Individual, Team Battle, atau Turnamen) atau kelola sesi aktif.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        {/* New Game Setup */}
+        <form
+          onSubmit={handleCreateSession}
+          className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+        >
+          <h2 className="font-display text-lg font-bold text-slate-950">Luncurkan Sesi Baru</h2>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Pilih Kuis</label>
+            <select
+              value={quizId}
+              onChange={(e) => setQuizId(e.target.value)}
+              className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-sm"
+            >
+              {quizzes.map((q) => (
+                <option key={q.id} value={q.id}>
+                  {q.title} ({q.questions.length} soal)
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Mode Permainan</label>
+              <select
+                value={mode}
+                onChange={(e) => setMode(e.target.value as GameMode)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-sm"
+              >
+                <option value="individual">Individual</option>
+                <option value="team">Team Battle</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Gaya Opsi</label>
+              <select
+                value={answerStyle}
+                onChange={(e) => setAnswerStyle(e.target.value as AnswerStyle)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-sm"
+              >
+                <option value="abcd">Label A / B / C / D</option>
+                <option value="color_shape">Warna & Bentuk</option>
+              </select>
+            </div>
+          </div>
+
+          {mode === 'team' && (
+            <div className="space-y-3 p-4 bg-slate-50 rounded-lg border border-slate-200">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Metode Agregasi Skor Tim
+                </label>
+                <select
+                  value={teamAggregation}
+                  onChange={(e) => setTeamAggregation(e.target.value as TeamAggregation)}
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm"
+                >
+                  <option value="average">Rata-rata Anggota (Adil untuk ukuran tim berbeda)</option>
+                  <option value="total">Total Skor Tim</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Nama Tim (pisahkan dengan koma)
+                </label>
+                <input
+                  type="text"
+                  value={teamNamesText}
+                  onChange={(e) => setTeamNamesText(e.target.value)}
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs"
+                />
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Jumlah Finalis / Leaderboard Display (Top N)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={500}
+              value={leaderboardTopN}
+              onChange={(e) => setLeaderboardTopN(Number(e.target.value))}
+              className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-sm font-mono tabular-nums"
+            />
+          </div>
+
+          {error && (
+            <div role="alert" className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+              {error}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={creating || quizzes.length === 0}
+            className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-semibold rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <Play className="w-4 h-4" />
+            {creating ? 'Membuat Room...' : 'Buat PIN & Buka Console'}
+          </button>
+        </form>
+
+        {/* Session List */}
+        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6">
+          <h2 className="font-display text-lg font-bold text-slate-950 mb-4">
+            Riwayat & Sesi Aktif
+          </h2>
+          {sessions.length === 0 ? (
+            <p className="text-xs text-slate-500 py-8 text-center">Belum ada sesi permainan.</p>
+          ) : (
+            <div className="divide-y divide-slate-200">
+              {sessions.map((s) => (
+                <div key={s.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs text-slate-500">
+                      <span className="font-mono font-bold text-slate-900">PIN {s.pin}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="capitalize">{s.mode}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{s.status}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">{s.participantCount} peserta</span>
+                    </div>
+                    <p className="font-semibold text-sm text-slate-900 mt-0.5">{s.quizTitle}</p>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openExistingSession(s.id)}
+                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                    >
+                      Buka Console
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenPresentation(s.pin)}
+                      className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-lg cursor-pointer"
+                    >
+                      Presentasi
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

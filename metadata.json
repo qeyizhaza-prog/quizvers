@@ -1,0 +1,6 @@
+{
+  "name": "QUIZVERSE",
+  "description": "Interactive AI Quiz Studio, Real-Time Game Engine, Flexible Tournament Platform, and Learning Analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

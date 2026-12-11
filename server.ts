@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -229,6 +230,10 @@ async function bootstrapServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
 
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, status: 'healthy', timestamp: new Date().toISOString() });
+  });
+
   // Serve uploaded question illustration images
   const uploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
   fs.mkdirSync(uploadsDir, { recursive: true });
@@ -338,6 +343,91 @@ async function bootstrapServer() {
       user: store.sanitizeUser(user),
       entitlements: store.db.plans[user.plan],
     });
+  });
+
+  app.get('/api/auth/config', (_req: Request, res: Response) => {
+    dotenv.config({ override: true });
+    const rawId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+    const googleClientId =
+      rawId && rawId !== 'PASTE_GOOGLE_CLIENT_ID_DISINI' ? rawId : '';
+    res.json({ googleClientId });
+  });
+
+  // 1-Step Google / Gmail Sign-In (verifies Google Identity Services ID token)
+  app.post('/api/auth/google', rateLimit('auth', 30, 60_000), async (req: Request, res: Response) => {
+    dotenv.config({ override: true });
+    const googleClientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+    const credential = typeof req.body?.credential === 'string' ? req.body.credential.trim() : '';
+
+    if (!googleClientId || googleClientId === 'PASTE_GOOGLE_CLIENT_ID_DISINI') {
+      res.status(503).json({
+        error: 'GOOGLE_CLIENT_ID belum dikonfigurasi di file .env.',
+      });
+      return;
+    }
+    if (!credential) {
+      res.status(400).json({ error: 'Token Google tidak ditemukan.' });
+      return;
+    }
+
+    try {
+      const verifyResp = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`
+      );
+      if (!verifyResp.ok) {
+        res.status(401).json({ error: 'Token Google tidak valid atau kedaluwarsa.' });
+        return;
+      }
+      const payload = (await verifyResp.json()) as {
+        aud?: string;
+        email?: string;
+        email_verified?: string | boolean;
+        name?: string;
+        hd?: string;
+      };
+
+      if (payload.aud !== googleClientId) {
+        res.status(401).json({ error: 'Client ID Google tidak cocok.' });
+        return;
+      }
+      const isVerified = payload.email_verified === true || payload.email_verified === 'true';
+      if (!payload.email || !isVerified) {
+        res.status(401).json({ error: 'Email Google belum terverifikasi.' });
+        return;
+      }
+
+      const cleanEmail = payload.email.trim().toLowerCase();
+      let user = store.db.users.find((u) => u.email.toLowerCase() === cleanEmail);
+      if (!user) {
+        const displayName = (payload.name || cleanEmail.split('@')[0] || 'Host').trim().slice(0, 60);
+        user = {
+          id: `host_${crypto.randomBytes(6).toString('hex')}`,
+          email: cleanEmail,
+          name: displayName,
+          organization: payload.hd || 'Google Account',
+          role: 'host',
+          plan: 'free',
+          aiUsageThisMonth: 0,
+          passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
+          createdAt: new Date().toISOString(),
+        };
+        store.db.users.push(user);
+        store.addAuditLog(user.id, user.email, 'HOST_REGISTERED_GOOGLE', user.organization);
+        store.save();
+      } else {
+        store.addAuditLog(user.id, user.email, 'HOST_LOGIN_GOOGLE', user.organization);
+        store.save();
+      }
+
+      const token = signHostToken(user.id);
+      res.json({
+        token,
+        user: store.sanitizeUser(user),
+        entitlements: store.db.plans[user.plan],
+      });
+    } catch {
+      res.status(502).json({ error: 'Gagal memverifikasi akun Google. Periksa koneksi internet server.' });
+    }
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {

@@ -1,17 +1,22 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
+  Cpu,
   Database,
   FileText,
+  Gauge,
   Loader2,
   Plus,
   Sparkles,
   Trash2,
   Upload,
+  Zap,
 } from 'lucide-react';
 import type {
+  AiQuotaSummary,
+  AiTokenUsage,
   DifficultyLevel,
   DocumentRecord,
   LanguageCode,
@@ -78,6 +83,17 @@ export const AiQuizStudio: React.FC<AiQuizStudioProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [quota, setQuota] = useState<AiQuotaSummary | null>(null);
+
+  const loadQuota = () => {
+    apiFetch<{ quota: AiQuotaSummary }>('/api/ai/quota')
+      .then((res) => setQuota(res.quota))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadQuota();
+  }, []);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -108,7 +124,12 @@ export const AiQuizStudio: React.FC<AiQuizStudioProps> = ({
 
     try {
       if (sourceTab === 'topic') {
-        const res = await apiFetch<{ questions: Question[]; aiUsageThisMonth: number }>(
+        const res = await apiFetch<{
+          questions: Question[];
+          aiUsageThisMonth: number;
+          tokenUsage?: AiTokenUsage;
+          quota?: AiQuotaSummary;
+        }>(
           '/api/ai/generate-topic',
           {
             method: 'POST',
@@ -128,6 +149,12 @@ export const AiQuizStudio: React.FC<AiQuizStudioProps> = ({
         setStagedQuestions(res.questions);
         if (!draftTitle) setDraftTitle(`Kuis AI: ${topic.slice(0, 60)}`);
         onUsageUpdated(res.aiUsageThisMonth);
+        if (res.quota) setQuota(res.quota);
+        if (res.tokenUsage) {
+          setNotice(
+            `Berhasil membuat ${res.questions.length} soal · Pemakaian: ${res.tokenUsage.totalTokens.toLocaleString()} token (Input ${res.tokenUsage.promptTokens.toLocaleString()} / Output ${res.tokenUsage.outputTokens.toLocaleString()}) · Sisa hari ini: ${res.quota?.remainingToday ?? '-'}/${res.quota?.dailyLimit ?? 5}.`
+          );
+        }
       } else if (sourceTab === 'document') {
         if (!selectedFile && !rawText.trim()) {
           throw new Error('Unggah file PDF/DOCX/PPTX/TXT atau tempelkan teks materi.');
@@ -136,6 +163,8 @@ export const AiQuizStudio: React.FC<AiQuizStudioProps> = ({
           questions: Question[];
           extractedPreview: string;
           aiUsageThisMonth: number;
+          tokenUsage?: AiTokenUsage;
+          quota?: AiQuotaSummary;
         }>('/api/ai/generate-document', {
           method: 'POST',
           body: JSON.stringify({
@@ -158,12 +187,23 @@ export const AiQuizStudio: React.FC<AiQuizStudioProps> = ({
           setDraftTitle(`Kuis Dokumen: ${(selectedFile?.name || 'Materi').replace(/\.[^.]+$/, '')}`);
         }
         onUsageUpdated(res.aiUsageThisMonth);
+        if (res.quota) setQuota(res.quota);
+        if (res.tokenUsage) {
+          setNotice(
+            `Berhasil mengekstrak ${res.questions.length} soal · Pemakaian: ${res.tokenUsage.totalTokens.toLocaleString()} token (Input ${res.tokenUsage.promptTokens.toLocaleString()} / Output ${res.tokenUsage.outputTokens.toLocaleString()}) · Sisa hari ini: ${res.quota?.remainingToday ?? '-'}/${res.quota?.dailyLimit ?? 5}.`
+          );
+        }
         onDocumentsUpdated();
       } else {
         if (selectedBankIds.length === 0) {
           throw new Error('Pilih minimal 1 soal dari Question Bank.');
         }
-        const res = await apiFetch<{ questions: Question[]; aiUsageThisMonth: number }>(
+        const res = await apiFetch<{
+          questions: Question[];
+          aiUsageThisMonth: number;
+          tokenUsage?: AiTokenUsage;
+          quota?: AiQuotaSummary;
+        }>(
           '/api/ai/generate-bank-variations',
           {
             method: 'POST',
@@ -182,9 +222,16 @@ export const AiQuizStudio: React.FC<AiQuizStudioProps> = ({
         setStagedQuestions(res.questions);
         if (!draftTitle) setDraftTitle('Kuis Variasi Question Bank');
         onUsageUpdated(res.aiUsageThisMonth);
+        if (res.quota) setQuota(res.quota);
+        if (res.tokenUsage) {
+          setNotice(
+            `Berhasil membuat ${res.questions.length} variasi soal · Pemakaian: ${res.tokenUsage.totalTokens.toLocaleString()} token · Sisa hari ini: ${res.quota?.remainingToday ?? '-'}/${res.quota?.dailyLimit ?? 5}.`
+          );
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal menghasilkan soal AI.');
+      loadQuota();
     } finally {
       setGenerating(false);
     }
@@ -301,12 +348,117 @@ export const AiQuizStudio: React.FC<AiQuizStudioProps> = ({
           </p>
         </div>
         <div className="text-right font-mono text-xs text-slate-600 tabular-nums">
-          Kuota AI Bulan Ini:{' '}
+          Kuota Bulanan:{' '}
           <span className="font-bold text-slate-950">
-            {aiUsageThisMonth} / {entitlements.aiGenerationsPerMonth}
+            {quota ? quota.usedThisMonth : aiUsageThisMonth} / {quota ? quota.monthlyLimit : entitlements.aiGenerationsPerMonth}
           </span>
         </div>
       </div>
+
+      {/* Daily Limit (5x/day) & Token Usage Monitor */}
+      {(() => {
+        const dailyLimit = quota?.dailyLimit ?? 5;
+        const usedToday = quota?.usedToday ?? 0;
+        const remainingToday = quota?.remainingToday ?? dailyLimit;
+        const isExhausted = remainingToday <= 0;
+        const isLow = remainingToday === 1;
+        return (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Daily Generation Quota */}
+            <div
+              className={`rounded-xl border p-4 space-y-2.5 ${
+                isExhausted
+                  ? 'bg-rose-50 border-rose-200'
+                  : isLow
+                    ? 'bg-amber-50 border-amber-200'
+                    : 'bg-white border-slate-200'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-700 inline-flex items-center gap-1.5">
+                  <Gauge className="w-4 h-4 text-blue-600" />
+                  Kuota Generate Harian
+                </span>
+                <span
+                  className={`font-mono font-bold px-2 py-0.5 rounded-full text-[11px] ${
+                    isExhausted
+                      ? 'bg-rose-200 text-rose-800'
+                      : isLow
+                        ? 'bg-amber-200 text-amber-900'
+                        : 'bg-emerald-100 text-emerald-800'
+                  }`}
+                >
+                  Sisa {remainingToday} / {dailyLimit}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {Array.from({ length: dailyLimit }, (_, i) => {
+                  const used = i < usedToday;
+                  return (
+                    <div
+                      key={i}
+                      className={`h-2 flex-1 rounded-full transition-colors ${
+                        used
+                          ? isExhausted
+                            ? 'bg-rose-500'
+                            : 'bg-blue-600'
+                          : 'bg-slate-200'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-600 font-mono tabular-nums">
+                Terpakai hari ini: <strong className="text-slate-900">{usedToday}x</strong> · Reset otomatis besok 00:00
+              </p>
+            </div>
+
+            {/* Token Usage Today */}
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-700 inline-flex items-center gap-1.5">
+                  <Zap className="w-4 h-4 text-amber-500" />
+                  Pemakaian Token Hari Ini
+                </span>
+                {quota?.lastGenerationTokens && (
+                  <span className="font-mono text-[11px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full">
+                    Terakhir: {quota.lastGenerationTokens.totalTokens.toLocaleString()}
+                  </span>
+                )}
+              </div>
+              <p className="font-mono text-2xl font-bold text-slate-950 tabular-nums">
+                {(quota?.tokensToday.totalTokens ?? 0).toLocaleString()}{' '}
+                <span className="text-xs font-medium text-slate-500">token</span>
+              </p>
+              <p className="text-[11px] text-slate-500 font-mono tabular-nums">
+                Input: {(quota?.tokensToday.promptTokens ?? 0).toLocaleString()} · Output:{' '}
+                {(quota?.tokensToday.outputTokens ?? 0).toLocaleString()}
+              </p>
+            </div>
+
+            {/* Total Token & Monthly Remaining */}
+            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-700 inline-flex items-center gap-1.5">
+                  <Cpu className="w-4 h-4 text-indigo-600" />
+                  Total Pemakaian Token
+                </span>
+                <span className="font-mono text-[11px] text-slate-600">
+                  Sisa Bln: {quota ? quota.remainingThisMonth : Math.max(0, entitlements.aiGenerationsPerMonth - aiUsageThisMonth)}x
+                </span>
+              </div>
+              <p className="font-mono text-2xl font-bold text-slate-950 tabular-nums">
+                {(quota?.tokensTotal.totalTokens ?? 0).toLocaleString()}{' '}
+                <span className="text-xs font-medium text-slate-500">token</span>
+              </p>
+              <p className="text-[11px] text-slate-500 font-mono tabular-nums">
+                Input: {(quota?.tokensTotal.promptTokens ?? 0).toLocaleString()} · Output:{' '}
+                {(quota?.tokensTotal.outputTokens ?? 0).toLocaleString()}
+              </p>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Mode Selector */}
       <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
@@ -571,7 +723,7 @@ export const AiQuizStudio: React.FC<AiQuizStudioProps> = ({
 
           <button
             type="submit"
-            disabled={generating}
+            disabled={generating || (quota !== null && quota.remainingToday <= 0)}
             className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
           >
             {generating ? (
@@ -579,10 +731,15 @@ export const AiQuizStudio: React.FC<AiQuizStudioProps> = ({
                 <Loader2 className="w-4 h-4 animate-spin" />
                 Menghasilkan Draft & AI QC...
               </>
+            ) : quota !== null && quota.remainingToday <= 0 ? (
+              <>
+                <AlertTriangle className="w-4 h-4" />
+                Kuota Harian Habis (0/{quota.dailyLimit}) — Reset Besok
+              </>
             ) : (
               <>
                 <Sparkles className="w-4 h-4" />
-                Generate Draft Soal
+                Generate Draft Soal ({quota ? `Sisa ${quota.remainingToday}/${quota.dailyLimit} hari ini` : 'Max 5x/hari'})
               </>
             )}
           </button>

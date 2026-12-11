@@ -19,6 +19,7 @@ import type {
   Quiz,
 } from '../types/quizverse';
 import { apiFetch } from '../lib/api';
+import { QuestionMediaManager } from './QuestionMedia';
 
 interface QuizBuilderProps {
   quizzes: Quiz[];
@@ -373,6 +374,12 @@ export const QuizBuilder: React.FC<QuizBuilderProps> = ({
                 onChange={(e) => updateQuestion(q.id, { text: e.target.value })}
                 placeholder="Tulis teks pertanyaan di sini..."
                 className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-lg text-sm focus:border-blue-600 focus:outline-none"
+              />
+
+              <QuestionMediaManager
+                mediaUrl={q.mediaUrl}
+                mediaDisplay={q.mediaDisplay}
+                onChange={(patch) => updateQuestion(q.id, patch)}
               />
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

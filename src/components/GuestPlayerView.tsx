@@ -10,8 +10,12 @@ import {
   WifiOff,
   XCircle,
 } from 'lucide-react';
-import type { AnswerStyle, GameMode, GameSession } from '../types/quizverse';
+import type { AnswerStyle, GameMode, GameSession, QuestionMediaDisplay } from '../types/quizverse';
 import { apiFetch, buildWsUrl, OPTION_VISUALS } from '../lib/api';
+import { CuteAvatar, getDeterministicAvatarId } from './CuteAvatars';
+import { AudioToggleButton, FestiveCountdown, FinalistPodium } from './GameEffects';
+import { QuestionWithMedia } from './QuestionMedia';
+import { soundEngine } from '../lib/soundEngine';
 
 interface PlayerStatePayload {
   sessionId: string;
@@ -21,11 +25,15 @@ interface PlayerStatePayload {
   answerStyle: AnswerStyle;
   status: GameSession['status'];
   stateVersion: number;
+  serverNow?: number;
   currentQuestionIndex: number;
   totalQuestions: number;
   questionStartedAt?: number;
   questionDeadlineAt?: number;
+  countdownEndsAt?: number;
+  countdownDurationMs?: number;
   pausedRemainingMs?: number;
+  podiumWinnerCount?: number;
   participantCount: number;
   teams: GameSession['teams'];
   question: {
@@ -37,6 +45,8 @@ interface PlayerStatePayload {
     durationSec: number;
     basePoints: number;
     maxSpeedBonus: number;
+    mediaUrl?: string;
+    mediaDisplay?: QuestionMediaDisplay;
     options: Array<{ id: string; text: string }>;
   } | null;
   correctOptionId?: string;
@@ -45,12 +55,14 @@ interface PlayerStatePayload {
     rank: number;
     participantId: string;
     nickname: string;
+    avatarId?: string;
     score: number;
     correctCount: number;
   }>;
   me?: {
     id: string;
     nickname: string;
+    avatarId?: string;
     teamId?: string;
     score: number;
     correctCount: number;
@@ -86,9 +98,21 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [remainingMs, setRemainingMs] = useState<number>(0);
+  const [exited, setExited] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const prevStatusRef = useRef<GameSession['status']>(initialState.status);
+  const lastTickSecRef = useRef<number>(-1);
+  const clockOffsetRef = useRef<number>(
+    typeof initialState.serverNow === 'number' ? initialState.serverNow - Date.now() : 0
+  );
+
+  useEffect(() => {
+    if (typeof state.serverNow === 'number') {
+      clockOffsetRef.current = state.serverNow - Date.now();
+    }
+  }, [state.serverNow]);
 
   useEffect(() => {
     let unmounted = false;
@@ -145,7 +169,8 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
         return;
       }
       if (state.status === 'question' && state.questionDeadlineAt) {
-        setRemainingMs(Math.max(0, state.questionDeadlineAt - Date.now()));
+        const syncedNow = Date.now() + clockOffsetRef.current;
+        setRemainingMs(Math.max(0, state.questionDeadlineAt - syncedNow));
       } else {
         setRemainingMs(0);
       }
@@ -154,6 +179,70 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
     const id = setInterval(tick, 100);
     return () => clearInterval(id);
   }, [state.status, state.questionDeadlineAt, state.pausedRemainingMs]);
+
+  // Full audio feedback + per-question & podium BGM for Player View
+  useEffect(() => {
+    return () => {
+      soundEngine.setBgm('none');
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevStatusRef.current !== state.status) {
+      prevStatusRef.current = state.status;
+      if (state.status === 'waiting') {
+        soundEngine.setBgm('lobby');
+      } else if (state.status === 'countdown') {
+        soundEngine.setBgm('none');
+      } else if (state.status === 'question') {
+        soundEngine.playQuestionStart();
+        soundEngine.setQuestionBgm(state.currentQuestionIndex);
+      } else if (state.status === 'paused') {
+        soundEngine.setBgm('none');
+      } else if (state.status === 'reveal') {
+        soundEngine.setBgm('none');
+        const answeredCorrectly =
+          state.myAnswer?.isCorrect ??
+          Boolean(
+            state.myAnswer?.optionId &&
+              state.correctOptionId &&
+              state.myAnswer.optionId === state.correctOptionId
+          );
+        if (answeredCorrectly) {
+          soundEngine.playRevealCorrect();
+        } else {
+          soundEngine.playRevealWrong();
+        }
+      } else if (state.status === 'leaderboard') {
+        soundEngine.setBgm('none');
+        soundEngine.playLeaderboard();
+      } else if (state.status === 'finished') {
+        soundEngine.startPodiumCelebration();
+      } else {
+        soundEngine.setBgm('none');
+      }
+    } else if (state.status === 'question') {
+      soundEngine.setQuestionBgm(state.currentQuestionIndex);
+    }
+  }, [
+    state.status,
+    state.currentQuestionIndex,
+    state.myAnswer?.isCorrect,
+    state.myAnswer?.optionId,
+    state.correctOptionId,
+  ]);
+
+  useEffect(() => {
+    if (state.status !== 'question' || state.myAnswer?.submitted) {
+      lastTickSecRef.current = -1;
+      return;
+    }
+    const sec = Math.ceil(remainingMs / 1000);
+    if (sec > 0 && sec <= 5 && sec !== lastTickSecRef.current) {
+      lastTickSecRef.current = sec;
+      soundEngine.playTimerTick(sec <= 3);
+    }
+  }, [state.status, state.myAnswer?.submitted, remainingMs]);
 
   const handleManualReconnect = async () => {
     setReconnecting(true);
@@ -173,11 +262,18 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
 
   const handleSubmitOption = async (optionId: string) => {
     if (!state.question || state.myAnswer?.submitted || submittingId) return;
+    soundEngine.playAnswerLock();
     setSubmittingId(optionId);
     setSubmitError(null);
     try {
       const res = await apiFetch<{
-        answer: { optionId: string; submitted: boolean; responseMs: number };
+        answer: {
+          optionId: string;
+          submitted: boolean;
+          responseMs: number;
+          isCorrect?: boolean;
+          pointsAwarded?: number;
+        };
       }>('/api/games/answer', {
         method: 'POST',
         body: JSON.stringify({
@@ -189,7 +285,12 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
       });
       setState((prev) => ({
         ...prev,
-        myAnswer: res.answer,
+        myAnswer: {
+          ...prev.myAnswer,
+          ...res.answer,
+          isCorrect: res.answer.isCorrect ?? prev.myAnswer?.isCorrect,
+          pointsAwarded: res.answer.pointsAwarded ?? prev.myAnswer?.pointsAwarded,
+        },
       }));
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Gagal mengirim jawaban.');
@@ -197,6 +298,46 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
       setSubmittingId(null);
     }
   };
+
+  const handleExitAndClose = () => {
+    soundEngine.setBgm('none');
+    sessionStorage.removeItem('quizverse_guest_session');
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    wsRef.current?.close();
+    // Clear main URL & old PIN query immediately so player can re-scan QR or enter a new PIN cleanly
+    window.history.replaceState({}, '', '/join');
+    setExited(true);
+    // Attempt to close the browser tab/window directly
+    try {
+      window.open('', '_self');
+      window.close();
+    } catch {
+      // ignore if browser blocks script-initiated close
+    }
+  };
+
+  if (exited) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-6 text-center space-y-5">
+        <div className="w-14 h-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center">
+          <LogOut className="w-7 h-7 text-slate-300" />
+        </div>
+        <div className="space-y-1.5 max-w-sm">
+          <h1 className="font-display text-2xl font-bold">Anda Telah Keluar</h1>
+          <p className="text-sm text-slate-400">
+            Sesi sebelumnya sudah ditutup. Anda bisa menutup tab ini, scan QR Code baru, atau langsung masukkan PIN baru.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onExit}
+          className="px-5 py-3 bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold rounded-xl transition-colors cursor-pointer"
+        >
+          Masukkan PIN Baru
+        </button>
+      </div>
+    );
+  }
 
   const myTeam = state.me?.teamId
     ? state.teams.find((t) => t.id === state.me?.teamId)
@@ -208,25 +349,33 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
     <div className="min-h-screen bg-slate-950 text-white flex flex-col">
       {/* Compact Player Status Header */}
       <header className="border-b border-slate-800 px-5 py-3.5 flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-xs text-slate-400">
-            <span className="font-mono font-bold text-slate-200">PIN {state.pin}</span>
-            <span aria-hidden="true">·</span>
-            <span className="truncate">{state.quizTitle}</span>
+        <div className="flex items-center gap-3 min-w-0">
+          <CuteAvatar
+            avatarId={state.me?.avatarId || getDeterministicAvatarId(state.me?.nickname || 'player')}
+            size={38}
+          />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-xs text-slate-400">
+              <span className="font-mono font-bold text-slate-200">PIN {state.pin}</span>
+              <span aria-hidden="true">·</span>
+              <span className="truncate">{state.quizTitle}</span>
+            </div>
+            <p className="text-sm font-bold text-white truncate mt-0.5">
+              {state.me?.nickname || 'Peserta'}
+              {myTeam && <span className="text-slate-400 font-normal ml-2">· {myTeam.name}</span>}
+            </p>
           </div>
-          <p className="text-sm font-bold text-white truncate mt-0.5">
-            {state.me?.nickname || 'Peserta'}
-            {myTeam && <span className="text-slate-400 font-normal ml-2">· {myTeam.name}</span>}
-          </p>
         </div>
 
-        <div className="flex items-center gap-4 shrink-0">
+        <div className="flex items-center gap-2.5 sm:gap-4 shrink-0">
           <div className="text-right">
             <p className="text-[11px] text-slate-400">Skor Anda</p>
             <p className="font-mono text-base font-bold text-blue-400 tabular-nums">
               {(state.me?.score ?? 0).toLocaleString()}
             </p>
           </div>
+
+          <AudioToggleButton variant="dark" />
 
           <button
             type="button"
@@ -244,11 +393,9 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
 
           <button
             type="button"
-            onClick={() => {
-              sessionStorage.removeItem('quizverse_guest_session');
-              onExit();
-            }}
+            onClick={handleExitAndClose}
             aria-label="Keluar dari game"
+            title="Keluar & tutup halaman"
             className="p-2 text-slate-400 hover:text-white rounded-lg cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
@@ -260,6 +407,14 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
       <main className="flex-1 max-w-3xl w-full mx-auto px-5 py-8 flex flex-col justify-center">
         {state.status === 'waiting' && (
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-4">
+            <div className="flex justify-center pt-2">
+              <CuteAvatar
+                avatarId={state.me?.avatarId || getDeterministicAvatarId(state.me?.nickname || 'player')}
+                size={96}
+                mood="happy"
+                bounce
+              />
+            </div>
             <p className="text-xs font-semibold text-blue-400 uppercase tracking-wider">
               Waiting Room
             </p>
@@ -276,15 +431,16 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
         )}
 
         {state.status === 'countdown' && (
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-10 text-center space-y-3">
-            <p className="text-sm font-medium text-blue-400">Bersiap</p>
-            <h1 className="font-display text-4xl font-bold">
-              Pertanyaan {state.currentQuestionIndex + 1} dari {state.totalQuestions}
-            </h1>
-            <p className="text-sm text-slate-400">
-              Ketepatan dan kecepatan menentukan bonus poin Anda.
-            </p>
-          </div>
+          <FestiveCountdown
+            countdownEndsAt={state.countdownEndsAt}
+            countdownDurationMs={state.countdownDurationMs}
+            serverNow={state.serverNow}
+            questionNumber={state.currentQuestionIndex + 1}
+            totalQuestions={state.totalQuestions}
+            isOpening={state.currentQuestionIndex === 0}
+            compact
+            playAudio
+          />
         )}
 
         {(state.status === 'question' || state.status === 'paused') && state.question && (
@@ -317,11 +473,13 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
               </div>
             )}
 
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8">
-              <h2 className="font-display text-xl sm:text-2xl font-bold leading-snug">
-                {state.question.text}
-              </h2>
-            </div>
+            <QuestionWithMedia
+              text={state.question.text}
+              mediaUrl={state.question.mediaUrl}
+              mediaDisplay={state.question.mediaDisplay}
+              surface="player"
+              isRevealed={false}
+            />
 
             {submitError && (
               <div role="alert" className="p-3 rounded-lg bg-rose-950/80 border border-rose-800 text-xs text-rose-200">
@@ -373,26 +531,41 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
           </div>
         )}
 
-        {state.status === 'reveal' && state.question && (
+        {state.status === 'reveal' && state.question && (() => {
+          const isPlayerCorrect =
+            state.myAnswer?.isCorrect ??
+            Boolean(
+              state.myAnswer?.optionId &&
+                state.correctOptionId &&
+                state.myAnswer.optionId === state.correctOptionId
+            );
+          return (
           <div className="space-y-5">
             <div
               className={`p-7 rounded-2xl border text-center space-y-2 ${
-                state.myAnswer?.isCorrect
+                isPlayerCorrect
                   ? 'bg-emerald-950/60 border-emerald-700'
                   : 'bg-rose-950/50 border-rose-800'
               }`}
             >
-              {state.myAnswer?.isCorrect ? (
+              <div className="flex justify-center pb-1">
+                <CuteAvatar
+                  avatarId={state.me?.avatarId || getDeterministicAvatarId(state.me?.nickname || 'player')}
+                  size={84}
+                  mood={isPlayerCorrect ? 'excited' : 'sad'}
+                />
+              </div>
+              {isPlayerCorrect ? (
                 <>
-                  <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto" />
+                  <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
                   <h2 className="font-display text-2xl font-bold text-white">Jawaban Benar!</h2>
                   <p className="font-mono text-lg font-bold text-emerald-300 tabular-nums">
-                    +{(state.myAnswer.pointsAwarded ?? 0).toLocaleString()} poin
+                    +{(state.myAnswer?.pointsAwarded ?? 0).toLocaleString()} poin
                   </p>
                 </>
               ) : (
                 <>
-                  <XCircle className="w-10 h-10 text-rose-400 mx-auto" />
+                  <XCircle className="w-8 h-8 text-rose-400 mx-auto" />
                   <h2 className="font-display text-2xl font-bold text-white">
                     {state.myAnswer ? 'Belum Tepat' : 'Waktu Habis'}
                   </h2>
@@ -412,15 +585,33 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
               </div>
             )}
           </div>
+          );
+        })()}
+
+        {state.status === 'finished' && (
+          <div className="space-y-6">
+            <FinalistPodium
+              leaderboard={state.leaderboard}
+              quizTitle={state.quizTitle}
+              myParticipantId={state.me?.id}
+              winnerCount={state.podiumWinnerCount ?? 3}
+              compact
+            />
+            <button
+              type="button"
+              onClick={handleExitAndClose}
+              className="w-full py-3.5 bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold rounded-xl cursor-pointer transition-colors"
+            >
+              Selesai & Tutup Halaman
+            </button>
+          </div>
         )}
 
-        {(state.status === 'leaderboard' || state.status === 'finished') && (
+        {state.status === 'leaderboard' && (
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-7 space-y-6">
             <div className="text-center space-y-2">
               <Trophy className="w-9 h-9 text-amber-400 mx-auto" />
-              <h2 className="font-display text-2xl font-bold">
-                {state.status === 'finished' ? 'Hasil Akhir Kompetisi' : 'Klasemen Sementara'}
-              </h2>
+              <h2 className="font-display text-2xl font-bold">Klasemen Sementara</h2>
               <p className="text-sm text-slate-300">
                 Posisi Anda: <span className="font-mono font-bold text-blue-400">#{state.me?.rank ?? '-'}</span> dengan{' '}
                 <span className="font-mono font-bold text-white tabular-nums">
@@ -442,6 +633,11 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
                     <span className="font-mono text-xs text-slate-400 w-6 tabular-nums">
                       #{entry.rank}
                     </span>
+                    <CuteAvatar
+                      avatarId={entry.avatarId || getDeterministicAvatarId(entry.nickname)}
+                      size={32}
+                      showCrown={entry.rank === 1}
+                    />
                     <span className="font-semibold">{entry.nickname}</span>
                   </div>
                   <span className="font-mono font-bold tabular-nums">
@@ -450,19 +646,6 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
                 </div>
               ))}
             </div>
-
-            {state.status === 'finished' && (
-              <button
-                type="button"
-                onClick={() => {
-                  sessionStorage.removeItem('quizverse_guest_session');
-                  onExit();
-                }}
-                className="w-full py-3 bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold rounded-lg cursor-pointer"
-              >
-                Selesai & Kembali ke Beranda
-              </button>
-            )}
           </div>
         )}
       </main>

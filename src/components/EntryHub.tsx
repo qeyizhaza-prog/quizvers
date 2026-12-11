@@ -12,6 +12,8 @@ import {
 } from 'lucide-react';
 import type { PlanEntitlements } from '../types/quizverse';
 import { apiFetch } from '../lib/api';
+import { AvatarPicker, CUTE_AVATARS } from './CuteAvatars';
+import { soundEngine } from '../lib/soundEngine';
 
 interface StoredGuestSession {
   pin: string;
@@ -21,6 +23,7 @@ interface StoredGuestSession {
 
 interface EntryHubProps {
   initialPin?: string;
+  focusedJoinOnly?: boolean;
   onGuestJoined: (data: {
     pin: string;
     sessionToken: string;
@@ -36,6 +39,7 @@ const GUEST_STORAGE_KEY = 'quizverse_guest_session';
 
 export const EntryHub: React.FC<EntryHubProps> = ({
   initialPin = '',
+  focusedJoinOnly = false,
   onGuestJoined,
   onOpenHostLogin,
   onOpenPresentation,
@@ -43,6 +47,9 @@ export const EntryHub: React.FC<EntryHubProps> = ({
 }) => {
   const [pin, setPin] = useState(initialPin);
   const [nickname, setNickname] = useState('');
+  const [avatarId, setAvatarId] = useState<string>(
+    () => CUTE_AVATARS[Math.floor(Math.random() * CUTE_AVATARS.length)].id
+  );
   const [displayPin, setDisplayPin] = useState(initialPin);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -82,8 +89,10 @@ export const EntryHub: React.FC<EntryHubProps> = ({
         state: unknown;
       }>('/api/games/join', {
         method: 'POST',
-        body: JSON.stringify({ pin: pin.trim(), nickname: nickname.trim() }),
+        body: JSON.stringify({ pin: pin.trim(), nickname: nickname.trim(), avatarId }),
       });
+
+      soundEngine.playJoin();
 
       const record: StoredGuestSession = {
         pin: pin.trim(),
@@ -133,6 +142,116 @@ export const EntryHub: React.FC<EntryHubProps> = ({
       setLoading(false);
     }
   };
+
+  const isQrFocusedJoin = Boolean(
+    focusedJoinOnly || (initialPin && initialPin.trim().length > 0)
+  );
+
+  const joinCard = (
+    <div className="bg-slate-950 text-white rounded-2xl p-6 sm:p-8 border border-slate-800 shadow-2xl">
+      <div className="space-y-1.5 mb-6">
+        {isQrFocusedJoin && (
+          <p className="font-display text-xs font-bold tracking-widest uppercase text-blue-400">
+            QUIZVERSE · LIVE ARENA
+          </p>
+        )}
+        <h2 className="font-display text-2xl font-bold tracking-tight">
+          Gabung ke Sesi Kuis
+        </h2>
+        <p className="text-sm text-slate-400">
+          Masuk sebagai Guest Player tanpa registrasi akun.
+        </p>
+      </div>
+
+      {savedGuest && (
+        <div className="mb-6 p-4 rounded-xl bg-blue-950/60 border border-blue-800/80 flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-blue-300">Sesi terdeteksi</p>
+            <p className="text-sm font-semibold text-white truncate">
+              {savedGuest.nickname} · PIN {savedGuest.pin}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleReconnectSaved}
+            disabled={loading}
+            className="px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Reconnect
+          </button>
+        </div>
+      )}
+
+      <form onSubmit={handleJoinSubmit} className="space-y-4">
+        <div>
+          <label htmlFor="join-pin" className="block text-xs font-medium text-slate-300 mb-1.5">
+            Game PIN (4–8 Karakter)
+          </label>
+          <input
+            id="join-pin"
+            type="text"
+            maxLength={8}
+            value={pin}
+            onChange={(e) => setPin(e.target.value.toUpperCase())}
+            placeholder="Contoh: 482910 atau QUIZ01"
+            className="w-full px-4 py-3 bg-slate-900 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-lg font-mono text-lg tracking-widest text-white placeholder:text-slate-600 tabular-nums uppercase"
+          />
+        </div>
+
+        <div>
+          <label htmlFor="join-nick" className="block text-xs font-medium text-slate-300 mb-1.5">
+            Nickname Peserta
+          </label>
+          <input
+            id="join-nick"
+            type="text"
+            maxLength={32}
+            value={nickname}
+            onChange={(e) => setNickname(e.target.value)}
+            placeholder="Masukkan nama tampilan Anda"
+            className="w-full px-4 py-3 bg-slate-900 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-lg text-sm text-white placeholder:text-slate-600"
+          />
+        </div>
+
+        <AvatarPicker
+          selectedId={avatarId}
+          onSelect={(id) => {
+            setAvatarId(id);
+            soundEngine.playPop();
+          }}
+        />
+
+        {error && (
+          <div role="alert" className="p-3 rounded-lg bg-rose-950/70 border border-rose-800 text-xs text-rose-200">
+            {error}
+          </div>
+        )}
+
+        <button
+          type="submit"
+          disabled={loading}
+          className="w-full py-3.5 px-5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold text-sm rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+        >
+          {loading ? 'Menghubungkan...' : 'Masuk Waiting Room'}
+          <ArrowRight className="w-4 h-4" />
+        </button>
+      </form>
+
+      <p className="text-xs text-slate-400 mt-5 leading-relaxed">
+        Koneksi terputus atau halaman ter-refresh? Smart Reconnect memulihkan progres, skor, dan sisa waktu resmi dari server.
+      </p>
+    </div>
+  );
+
+  // Focused Join-Only view when client scans QR code (?pin=...)
+  if (isQrFocusedJoin) {
+    return (
+      <div className="min-h-screen bg-gradient-to-b from-slate-950 via-indigo-950/60 to-slate-950 flex items-center justify-center p-4 sm:p-6">
+        <div className="w-full max-w-md">{joinCard}</div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -234,88 +353,7 @@ export const EntryHub: React.FC<EntryHubProps> = ({
 
           {/* Guest Join Card (No Account Needed) */}
           <div className="lg:col-span-5 flex flex-col justify-center">
-            <div className="bg-slate-950 text-white rounded-2xl p-8 border border-slate-800">
-              <div className="space-y-1.5 mb-6">
-                <h2 className="font-display text-2xl font-bold tracking-tight">
-                  Gabung ke Sesi Kuis
-                </h2>
-                <p className="text-sm text-slate-400">
-                  Masuk sebagai Guest Player tanpa registrasi akun.
-                </p>
-              </div>
-
-              {savedGuest && (
-                <div className="mb-6 p-4 rounded-xl bg-blue-950/60 border border-blue-800/80 flex items-center justify-between gap-4">
-                  <div className="min-w-0">
-                    <p className="text-xs font-medium text-blue-300">Sesi terdeteksi</p>
-                    <p className="text-sm font-semibold text-white truncate">
-                      {savedGuest.nickname} · PIN {savedGuest.pin}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleReconnectSaved}
-                    disabled={loading}
-                    className="px-3.5 py-2 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Reconnect
-                  </button>
-                </div>
-              )}
-
-              <form onSubmit={handleJoinSubmit} className="space-y-4">
-                <div>
-                  <label htmlFor="join-pin" className="block text-xs font-medium text-slate-300 mb-1.5">
-                    Game PIN (6 Digit)
-                  </label>
-                  <input
-                    id="join-pin"
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={8}
-                    value={pin}
-                    onChange={(e) => setPin(e.target.value)}
-                    placeholder="Contoh: 482910"
-                    className="w-full px-4 py-3 bg-slate-900 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-lg font-mono text-lg tracking-widest text-white placeholder:text-slate-600 tabular-nums"
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="join-nick" className="block text-xs font-medium text-slate-300 mb-1.5">
-                    Nickname Peserta
-                  </label>
-                  <input
-                    id="join-nick"
-                    type="text"
-                    maxLength={32}
-                    value={nickname}
-                    onChange={(e) => setNickname(e.target.value)}
-                    placeholder="Masukkan nama tampilan Anda"
-                    className="w-full px-4 py-3 bg-slate-900 border border-slate-700 focus:border-blue-500 focus:outline-none rounded-lg text-sm text-white placeholder:text-slate-600"
-                  />
-                </div>
-
-                {error && (
-                  <div role="alert" className="p-3 rounded-lg bg-rose-950/70 border border-rose-800 text-xs text-rose-200">
-                    {error}
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full py-3.5 px-5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-semibold text-sm rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  {loading ? 'Menghubungkan...' : 'Masuk Waiting Room'}
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </form>
-
-              <p className="text-xs text-slate-400 mt-5 leading-relaxed">
-                Koneksi terputus atau halaman ter-refresh? Smart Reconnect memulihkan progres, skor, dan sisa waktu resmi dari server.
-              </p>
-            </div>
+            {joinCard}
           </div>
         </div>
       </section>

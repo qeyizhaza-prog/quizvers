@@ -8,7 +8,7 @@ import { PresentationDisplay } from './components/PresentationDisplay';
 import { apiFetch, setHostAuthToken } from './lib/api';
 
 type ActiveRoute =
-  | { view: 'hub'; initialPin?: string }
+  | { view: 'hub'; initialPin?: string; focusedJoinOnly?: boolean }
   | {
       view: 'player';
       pin: string;
@@ -30,7 +30,10 @@ export default function App() {
       return { view: 'display', pin: displayPin };
     }
     const joinPin = params.get('pin') || '';
-    return { view: 'hub', initialPin: joinPin };
+    const isJoinPath =
+      window.location.pathname.replace(/\/+$/, '').toLowerCase() === '/join' ||
+      params.get('mode') === 'join';
+    return { view: 'hub', initialPin: joinPin, focusedJoinOnly: isJoinPath };
   });
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -90,8 +93,8 @@ export default function App() {
         sessionToken={route.sessionToken}
         initialState={route.initialState}
         onExit={() => {
-          window.history.replaceState({}, '', '/');
-          setRoute({ view: 'hub' });
+          window.history.replaceState({}, '', '/join');
+          setRoute({ view: 'hub', initialPin: '', focusedJoinOnly: true });
         }}
       />
     );
@@ -126,11 +129,22 @@ export default function App() {
           setRoute({ view: 'host', user, entitlements })
         }
         onOpenPresentation={(pin) => {
-          setRoute({
-            view: 'display',
-            pin,
-            returnHost: { user: route.user, entitlements: route.entitlements },
-          });
+          const url = `${window.location.origin}/?display=${encodeURIComponent(pin)}`;
+          const popup = window.open(
+            url,
+            `quizverse_display_${pin}`,
+            'width=1280,height=800,menubar=no,toolbar=no,location=no,status=no,resizable=yes,scrollbars=yes'
+          );
+          if (popup) {
+            popup.focus();
+          } else {
+            // Fallback to same-tab if browser blocks popup
+            setRoute({
+              view: 'display',
+              pin,
+              returnHost: { user: route.user, entitlements: route.entitlements },
+            });
+          }
         }}
         onLogout={() => {
           setHostAuthToken(null);
@@ -144,11 +158,12 @@ export default function App() {
     <>
       <EntryHub
         initialPin={route.initialPin}
+        focusedJoinOnly={route.focusedJoinOnly}
         onGuestJoined={(data) => {
           window.history.replaceState(
             {},
             '',
-            `/?pin=${encodeURIComponent(data.pin)}&autoreconnect=1`
+            `/join?pin=${encodeURIComponent(data.pin)}&autoreconnect=1`
           );
           setRoute({
             view: 'player',

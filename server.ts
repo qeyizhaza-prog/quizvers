@@ -1,11 +1,15 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
 import type {
+  AiQuotaSummary,
+  AiTokenUsage,
   DifficultyLevel,
   GameMode,
   LanguageCode,
@@ -25,7 +29,119 @@ import {
 import { hashPassword, store, verifyPassword, type StoredHostUser } from './server/store.ts';
 import { advanceTournamentRound, createTournament } from './server/tournamentEngine.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const DAILY_AI_GENERATE_LIMIT = Math.max(1, Number(process.env.DAILY_AI_LIMIT) || 5);
+
+function getLocalDateKey(input: Date | string = new Date()): string {
+  const d = typeof input === 'string' ? new Date(input) : input;
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function buildAiQuotaSummary(
+  user: StoredHostUser,
+  lastGenerationTokens?: AiTokenUsage
+): AiQuotaSummary {
+  const todayKey = getLocalDateKey();
+  const entitlements = store.db.plans[user.plan];
+  const userRecords = store.db.aiGenerations.filter(
+    (g) => g.hostId === user.id && g.status === 'success'
+  );
+  const todayRecords = userRecords.filter((g) => getLocalDateKey(g.createdAt) === todayKey);
+
+  const sumTokens = (rows: typeof userRecords): AiTokenUsage =>
+    rows.reduce<AiTokenUsage>(
+      (acc, r) => ({
+        promptTokens: acc.promptTokens + (r.promptTokens || 0),
+        outputTokens: acc.outputTokens + (r.outputTokens || 0),
+        totalTokens: acc.totalTokens + (r.totalTokens || 0),
+      }),
+      { promptTokens: 0, outputTokens: 0, totalTokens: 0 }
+    );
+
+  const usedToday = todayRecords.length;
+  const latestRecord = userRecords[0];
+  const resolvedLast =
+    lastGenerationTokens ||
+    (latestRecord && (latestRecord.totalTokens || 0) > 0
+      ? {
+          promptTokens: latestRecord.promptTokens || 0,
+          outputTokens: latestRecord.outputTokens || 0,
+          totalTokens: latestRecord.totalTokens || 0,
+        }
+      : undefined);
+
+  return {
+    dailyLimit: DAILY_AI_GENERATE_LIMIT,
+    usedToday,
+    remainingToday: Math.max(0, DAILY_AI_GENERATE_LIMIT - usedToday),
+    monthlyLimit: entitlements.aiGenerationsPerMonth,
+    usedThisMonth: user.aiUsageThisMonth,
+    remainingThisMonth: Math.max(0, entitlements.aiGenerationsPerMonth - user.aiUsageThisMonth),
+    tokensToday: sumTokens(todayRecords),
+    tokensTotal: sumTokens(userRecords),
+    lastGenerationTokens: resolvedLast,
+    resetDate: todayKey,
+  };
+}
+
+function getLanIpAddress(): string | null {
+  const nets = os.networkInterfaces();
+  const candidates: { address: string; priority: number }[] = [];
+  for (const [name, addrs] of Object.entries(nets)) {
+    if (!addrs) continue;
+    const lowerName = name.toLowerCase();
+    const isVirtual =
+      lowerName.includes('vethernet') ||
+      lowerName.includes('wsl') ||
+      lowerName.includes('hyper-v') ||
+      lowerName.includes('virtual') ||
+      lowerName.includes('vmware') ||
+      lowerName.includes('docker') ||
+      lowerName.includes('loopback');
+    for (const addr of addrs) {
+      if (addr.family !== 'IPv4' || addr.internal) continue;
+      let priority = isVirtual ? 10 : 1;
+      if (!isVirtual && (lowerName.includes('wi-fi') || lowerName.includes('wifi') || lowerName.includes('wlan'))) {
+        priority = 0;
+      }
+      candidates.push({ address: addr.address, priority });
+    }
+  }
+  candidates.sort((a, b) => a.priority - b.priority);
+  return candidates[0]?.address ?? null;
+}
+
+function resolvePublicOrigin(req: Request): string {
+  const envUrl = process.env.PUBLIC_URL?.trim().replace(/\/+$/, '');
+  if (envUrl) return envUrl;
+
+  const rawOrigin =
+    (req.headers.origin as string) ||
+    `${req.protocol}://${req.get('host') || `localhost:${PORT}`}`;
+  try {
+    const parsed = new URL(rawOrigin);
+    const host = parsed.hostname.toLowerCase();
+    const isLocal =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.endsWith('.localhost');
+    if (isLocal) {
+      const lanIp = getLanIpAddress();
+      if (lanIp) {
+        return `http://${lanIp}:${PORT}`;
+      }
+    }
+    return parsed.origin;
+  } catch {
+    const lanIp = getLanIpAddress();
+    return lanIp ? `http://${lanIp}:${PORT}` : `http://localhost:${PORT}`;
+  }
+}
 
 interface AuthedRequest extends Request {
   user?: StoredHostUser;
@@ -112,6 +228,35 @@ async function bootstrapServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
+
+  // Serve uploaded question illustration images
+  const uploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  app.use('/uploads', express.static(uploadsDir));
+
+  // Upload question illustration image (base64 data URL -> saved under /uploads)
+  app.post('/api/uploads/image', requireAuth, rateLimit('upload', 40, 60_000), (req: AuthedRequest, res: Response) => {
+    const { dataUrl } = req.body || {};
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+      res.status(400).json({ error: 'Format gambar tidak valid. Gunakan PNG, JPG, WEBP, atau GIF.' });
+      return;
+    }
+    const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,(.+)$/i.exec(dataUrl);
+    if (!match) {
+      res.status(400).json({ error: 'Tipe file gambar tidak didukung.' });
+      return;
+    }
+    const ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
+    const buf = Buffer.from(match[2], 'base64');
+    if (buf.length > 6 * 1024 * 1024) {
+      res.status(400).json({ error: 'Ukuran gambar maksimal 6 MB.' });
+      return;
+    }
+    const fileName = `qimg_${Date.now()}_${crypto.randomBytes(5).toString('hex')}.${ext}`;
+    const filePath = path.join(uploadsDir, fileName);
+    fs.writeFileSync(filePath, buf);
+    res.status(201).json({ url: `/uploads/${fileName}` });
+  });
 
   const server = http.createServer(app);
   gameEngine.attach(server);
@@ -464,12 +609,25 @@ async function bootstrapServer() {
   // ==========================================
   // AI QUIZ STUDIO (GEMINI 4 HYDROGEN)
   // ==========================================
+  app.get('/api/ai/quota', requireAuth, (req: AuthedRequest, res: Response) => {
+    res.json({ quota: buildAiQuotaSummary(req.user!) });
+  });
+
   app.post('/api/ai/generate-topic', requireAuth, rateLimit('ai', 15, 60_000), async (req: AuthedRequest, res: Response) => {
     const user = req.user!;
     const entitlements = store.db.plans[user.plan];
+    const currentQuota = buildAiQuotaSummary(user);
+    if (currentQuota.remainingToday <= 0) {
+      res.status(429).json({
+        error: `Batas generate soal harian (${currentQuota.dailyLimit}x/hari) telah tercapai. Kuota akan direset besok.`,
+        quota: currentQuota,
+      });
+      return;
+    }
     if (user.aiUsageThisMonth >= entitlements.aiGenerationsPerMonth) {
       res.status(403).json({
         error: `Kuota AI bulan ini (${entitlements.aiGenerationsPerMonth}) telah tercapai. Upgrade paket untuk kuota lebih besar.`,
+        quota: currentQuota,
       });
       return;
     }
@@ -493,7 +651,7 @@ async function bootstrapServer() {
     const clampedCount = Math.max(1, Math.min(entitlements.maxQuestionsPerAiRequest, Number(count) || 5));
 
     try {
-      const questions = await generateQuizFromTopic({
+      const { questions, tokenUsage } = await generateQuizFromTopic({
         topic: topic.trim(),
         language: language === 'en' ? 'en' : 'id',
         count: clampedCount,
@@ -515,12 +673,16 @@ async function bootstrapServer() {
         difficulty: difficulty as DifficultyLevel,
         requestedCount: clampedCount,
         generatedCount: questions.length,
+        promptTokens: tokenUsage.promptTokens,
+        outputTokens: tokenUsage.outputTokens,
+        totalTokens: tokenUsage.totalTokens,
         status: 'success',
         createdAt: new Date().toISOString(),
       });
       store.save();
 
-      res.json({ questions, aiUsageThisMonth: user.aiUsageThisMonth });
+      const quota = buildAiQuotaSummary(user, tokenUsage);
+      res.json({ questions, aiUsageThisMonth: user.aiUsageThisMonth, tokenUsage, quota });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal memproses AI Topic Generator.';
       res.status(502).json({ error: message });
@@ -534,9 +696,18 @@ async function bootstrapServer() {
       res.status(403).json({ error: 'Document AI tidak tersedia di paket Anda.' });
       return;
     }
+    const currentQuota = buildAiQuotaSummary(user);
+    if (currentQuota.remainingToday <= 0) {
+      res.status(429).json({
+        error: `Batas generate soal harian (${currentQuota.dailyLimit}x/hari) telah tercapai. Kuota akan direset besok.`,
+        quota: currentQuota,
+      });
+      return;
+    }
     if (user.aiUsageThisMonth >= entitlements.aiGenerationsPerMonth) {
       res.status(403).json({
         error: `Kuota AI bulan ini (${entitlements.aiGenerationsPerMonth}) telah tercapai.`,
+        quota: currentQuota,
       });
       return;
     }
@@ -595,15 +766,21 @@ async function bootstrapServer() {
         difficulty: difficulty as DifficultyLevel,
         requestedCount: clampedCount,
         generatedCount: result.questions.length,
+        promptTokens: result.tokenUsage.promptTokens,
+        outputTokens: result.tokenUsage.outputTokens,
+        totalTokens: result.tokenUsage.totalTokens,
         status: 'success',
         createdAt: new Date().toISOString(),
       });
       store.save();
 
+      const quota = buildAiQuotaSummary(user, result.tokenUsage);
       res.json({
         questions: result.questions,
         extractedPreview: result.extractedPreview,
         aiUsageThisMonth: user.aiUsageThisMonth,
+        tokenUsage: result.tokenUsage,
+        quota,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal memproses dokumen AI.';
@@ -614,8 +791,19 @@ async function bootstrapServer() {
   app.post('/api/ai/generate-bank-variations', requireAuth, rateLimit('ai', 15, 60_000), async (req: AuthedRequest, res: Response) => {
     const user = req.user!;
     const entitlements = store.db.plans[user.plan];
+    const currentQuota = buildAiQuotaSummary(user);
+    if (currentQuota.remainingToday <= 0) {
+      res.status(429).json({
+        error: `Batas generate soal harian (${currentQuota.dailyLimit}x/hari) telah tercapai. Kuota akan direset besok.`,
+        quota: currentQuota,
+      });
+      return;
+    }
     if (user.aiUsageThisMonth >= entitlements.aiGenerationsPerMonth) {
-      res.status(403).json({ error: 'Kuota AI bulan ini telah tercapai.' });
+      res.status(403).json({
+        error: 'Kuota AI bulan ini telah tercapai.',
+        quota: currentQuota,
+      });
       return;
     }
 
@@ -646,7 +834,7 @@ async function bootstrapServer() {
     const clampedCount = Math.max(1, Math.min(entitlements.maxQuestionsPerAiRequest, Number(count) || 5));
 
     try {
-      const questions = await generateVariationsFromBank({
+      const { questions, tokenUsage } = await generateVariationsFromBank({
         sourceItems,
         language: language === 'en' ? 'en' : 'id',
         count: clampedCount,
@@ -667,11 +855,15 @@ async function bootstrapServer() {
         difficulty: difficulty as DifficultyLevel,
         requestedCount: clampedCount,
         generatedCount: questions.length,
+        promptTokens: tokenUsage.promptTokens,
+        outputTokens: tokenUsage.outputTokens,
+        totalTokens: tokenUsage.totalTokens,
         status: 'success',
         createdAt: new Date().toISOString(),
       });
       store.save();
-      res.json({ questions, aiUsageThisMonth: user.aiUsageThisMonth });
+      const quota = buildAiQuotaSummary(user, tokenUsage);
+      res.json({ questions, aiUsageThisMonth: user.aiUsageThisMonth, tokenUsage, quota });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal membuat variasi dari Question Bank.';
       res.status(502).json({ error: message });
@@ -688,6 +880,7 @@ async function bootstrapServer() {
       .map((s) => ({
         id: s.id,
         pin: s.pin,
+        isBookedPin: Boolean(s.isBookedPin),
         quizId: s.quizId,
         quizTitle: s.quizTitle,
         mode: s.mode,
@@ -733,6 +926,8 @@ async function bootstrapServer() {
       teamAggregation,
       answerStyle: body.answerStyle === 'color_shape' ? 'color_shape' : body.answerStyle === 'abcd' ? 'abcd' : quiz.answerStyle,
       leaderboardTopN: Number(body.leaderboardTopN) || 10,
+      podiumWinnerCount: Number(body.podiumWinnerCount) || 3,
+      bookedPin: typeof body.bookedPin === 'string' ? body.bookedPin : undefined,
       maxParticipants: entitlements.maxParticipantsPerGame,
       teamNames: Array.isArray(body.teamNames) ? body.teamNames : undefined,
       tournamentId: typeof body.tournamentId === 'string' ? body.tournamentId : undefined,
@@ -772,10 +967,8 @@ async function bootstrapServer() {
 
   app.get('/api/games/qr/:pin', async (req: Request, res: Response) => {
     const pin = String(req.params.pin || '').trim();
-    const origin =
-      (req.headers.origin as string) ||
-      `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
-    const joinUrl = `${origin}/?pin=${encodeURIComponent(pin)}`;
+    const origin = resolvePublicOrigin(req);
+    const joinUrl = `${origin}/join?pin=${encodeURIComponent(pin)}`;
     try {
       const svg = await QRCode.toString(joinUrl, {
         type: 'svg',
@@ -852,6 +1045,16 @@ async function bootstrapServer() {
     }
   });
 
+  app.post('/api/games/:id/reset', requireAuth, (req: AuthedRequest, res: Response) => {
+    try {
+      const keepParticipants = Boolean(req.body?.keepParticipants);
+      const session = gameEngine.resetSession(req.params.id, req.user!.id, { keepParticipants });
+      res.json({ state: gameEngine.buildSafeStatePayload(session, 'host') });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mereset/replay sesi.' });
+    }
+  });
+
   app.patch('/api/games/:id/display-settings', requireAuth, (req: AuthedRequest, res: Response) => {
     try {
       const session = gameEngine.updateDisplaySettings(req.params.id, req.user!.id, req.body || {});
@@ -863,7 +1066,8 @@ async function bootstrapServer() {
 
   // Host-controlled Presentation Display snapshot endpoint (no answer key leaked before reveal)
   app.get('/api/display/:pin', (req: Request, res: Response) => {
-    const session = store.db.gameSessions.find((s) => s.pin === String(req.params.pin || '').trim());
+    const cleanPin = String(req.params.pin || '').trim().toUpperCase();
+    const session = store.db.gameSessions.find((s) => s.pin.toUpperCase() === cleanPin);
     if (!session) {
       res.status(404).json({ error: 'PIN sesi tidak ditemukan.' });
       return;
@@ -875,13 +1079,18 @@ async function bootstrapServer() {
   // GUEST PLAYER JOIN, RECONNECT, STATE, SUBMIT
   // ==========================================
   app.post('/api/games/join', rateLimit('join', 40, 60_000), (req: Request, res: Response) => {
-    const { pin, nickname, teamId } = req.body || {};
+    const { pin, nickname, teamId, avatarId } = req.body || {};
     if (typeof pin !== 'string' || typeof nickname !== 'string') {
       res.status(400).json({ error: 'PIN dan nickname wajib diisi.' });
       return;
     }
     try {
-      const result = gameEngine.joinGame(pin, nickname, typeof teamId === 'string' ? teamId : undefined);
+      const result = gameEngine.joinGame(
+        pin,
+        nickname,
+        typeof teamId === 'string' ? teamId : undefined,
+        typeof avatarId === 'string' ? avatarId : undefined
+      );
       res.json({
         sessionToken: result.sessionToken,
         participantId: result.participant.id,
@@ -1112,7 +1321,12 @@ async function bootstrapServer() {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`QUIZVERSE server listening on http://0.0.0.0:${PORT}`);
+    const lanIp = getLanIpAddress();
+    console.log(`QUIZVERSE server listening on:`);
+    console.log(`  Local:   http://localhost:${PORT}`);
+    if (lanIp) {
+      console.log(`  Network: http://${lanIp}:${PORT} (digunakan otomatis untuk QR HP)`);
+    }
   });
 }
 

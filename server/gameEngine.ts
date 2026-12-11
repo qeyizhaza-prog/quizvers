@@ -53,7 +53,7 @@ export class GameEngine {
     const rawToken = url.searchParams.get('token') || '';
     const hostAuthHeader = url.searchParams.get('hostToken') || '';
 
-    const session = store.db.gameSessions.find((s) => s.pin === pin);
+    const session = store.db.gameSessions.find((s) => s.pin.toUpperCase() === pin.toUpperCase());
     if (!session) {
       ws.send(JSON.stringify({ type: 'error', message: 'Game PIN not found.' }));
       ws.close();
@@ -208,6 +208,7 @@ export class GameEngine {
       basePoints: q.basePoints,
       maxSpeedBonus: q.maxSpeedBonus,
       mediaUrl: q.mediaUrl,
+      mediaDisplay: q.mediaDisplay,
       options: q.options.map((o) => ({ id: o.id, text: o.text })),
     };
   }
@@ -238,6 +239,7 @@ export class GameEngine {
         rank,
         participantId: p.id,
         nickname: p.nickname,
+        avatarId: p.avatarId,
         teamId: p.teamId,
         teamName: team?.name,
         teamColor: team?.color,
@@ -325,8 +327,14 @@ export class GameEngine {
       session.status === 'leaderboard' ||
       session.status === 'finished';
 
+    const podiumWinnerCount = Math.max(1, Math.min(20, session.podiumWinnerCount ?? 3));
+    const displayLimit =
+      session.status === 'finished'
+        ? Math.max(session.leaderboardTopN, podiumWinnerCount)
+        : session.leaderboardTopN;
+
     const leaderboard = showLeaderboard
-      ? this.computeLeaderboard(session, channel === 'host' ? undefined : session.leaderboardTopN)
+      ? this.computeLeaderboard(session, channel === 'host' ? undefined : displayLimit)
       : [];
 
     const teamLeaderboard = showLeaderboard ? this.computeTeamLeaderboard(session) : [];
@@ -334,6 +342,7 @@ export class GameEngine {
     return {
       sessionId: session.id,
       pin: session.pin,
+      isBookedPin: Boolean(session.isBookedPin),
       quizTitle: session.quizTitle,
       mode: session.mode,
       teamAggregation: session.teamAggregation,
@@ -345,8 +354,11 @@ export class GameEngine {
       totalQuestions: session.questionOrder.length,
       questionStartedAt: session.questionStartedAt,
       questionDeadlineAt: session.questionDeadlineAt,
+      countdownEndsAt: session.countdownEndsAt,
+      countdownDurationMs: session.countdownDurationMs,
       pausedRemainingMs: session.pausedRemainingMs,
       leaderboardTopN: session.leaderboardTopN,
+      podiumWinnerCount,
       showLeaderboardOnDisplay: session.showLeaderboardOnDisplay,
       participantCount: session.participants.length,
       connectedCount: session.participants.filter((p) => p.connected).length,
@@ -365,6 +377,7 @@ export class GameEngine {
         ? {
             id: myParticipant.id,
             nickname: myParticipant.nickname,
+            avatarId: myParticipant.avatarId,
             teamId: myParticipant.teamId,
             score: myParticipant.score,
             correctCount: myParticipant.correctCount,
@@ -383,8 +396,19 @@ export class GameEngine {
             responseMs: myAnswer.responseMs,
           }
         : undefined,
-      // Host-only fields
-      participants: channel === 'host' ? session.participants : undefined,
+      // Host & display roster fields
+      participants:
+        channel === 'host'
+          ? session.participants
+          : channel === 'display'
+            ? session.participants.map((p) => ({
+                id: p.id,
+                nickname: p.nickname,
+                avatarId: p.avatarId,
+                teamId: p.teamId,
+                connected: p.connected,
+              }))
+            : undefined,
       events: channel === 'host' ? session.events.slice(0, 40) : undefined,
     };
   }
@@ -414,7 +438,9 @@ export class GameEngine {
     teamAggregation: GameSession['teamAggregation'];
     answerStyle: GameSession['answerStyle'];
     leaderboardTopN: number;
+    podiumWinnerCount?: number;
     maxParticipants: number;
+    bookedPin?: string;
     teamNames?: string[];
     tournamentId?: string;
     tournamentRoundId?: string;
@@ -423,20 +449,36 @@ export class GameEngine {
     if (!quiz) throw new Error('Quiz not found');
     if (quiz.questions.length === 0) throw new Error('Quiz has no questions');
 
-    // Generate unique 6-digit PIN
+    // Support custom Booked PIN or generate unique 6-digit PIN
     let pin = '';
-    for (let attempt = 0; attempt < 25; attempt++) {
-      const candidate = String(Math.floor(100000 + Math.random() * 900000));
-      const conflict = store.db.gameSessions.some(
-        (s) => s.pin === candidate && s.status !== 'finished' && s.status !== 'cancelled'
-      );
-      if (!conflict) {
-        pin = candidate;
-        break;
+    let isBookedPin = false;
+    const rawBooked = (params.bookedPin || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (rawBooked) {
+      if (rawBooked.length < 4 || rawBooked.length > 8) {
+        throw new Error('Booking PIN harus terdiri dari 4–8 karakter (huruf/angka).');
       }
-    }
-    if (!pin) {
-      pin = String(Math.floor(100000 + Math.random() * 900000));
+      const activeConflict = store.db.gameSessions.find(
+        (s) => s.pin.toUpperCase() === rawBooked && s.status !== 'finished' && s.status !== 'cancelled'
+      );
+      if (activeConflict) {
+        throw new Error(`PIN "${rawBooked}" sedang aktif digunakan di sesi lain.`);
+      }
+      pin = rawBooked;
+      isBookedPin = true;
+    } else {
+      for (let attempt = 0; attempt < 25; attempt++) {
+        const candidate = String(Math.floor(100000 + Math.random() * 900000));
+        const conflict = store.db.gameSessions.some(
+          (s) => s.pin === candidate && s.status !== 'finished' && s.status !== 'cancelled'
+        );
+        if (!conflict) {
+          pin = candidate;
+          break;
+        }
+      }
+      if (!pin) {
+        pin = String(Math.floor(100000 + Math.random() * 900000));
+      }
     }
 
     const questionOrder = quiz.questions.map((q) => q.id);
@@ -471,6 +513,7 @@ export class GameEngine {
     const session: GameSession = {
       id: `sess_${crypto.randomBytes(6).toString('hex')}`,
       pin,
+      isBookedPin,
       quizId: quiz.id,
       quizTitle: quiz.title,
       hostId: params.hostId,
@@ -484,6 +527,7 @@ export class GameEngine {
       questionOrder,
       optionOrders,
       leaderboardTopN: params.leaderboardTopN || 10,
+      podiumWinnerCount: Math.max(1, Math.min(20, Math.floor(params.podiumWinnerCount || 3))),
       showLeaderboardOnDisplay: true,
       tournamentId: params.tournamentId,
       tournamentRoundId: params.tournamentRoundId,
@@ -500,8 +544,9 @@ export class GameEngine {
     return session;
   }
 
-  joinGame(pin: string, nickname: string, preferredTeamId?: string) {
-    const session = store.db.gameSessions.find((s) => s.pin === pin.trim());
+  joinGame(pin: string, nickname: string, preferredTeamId?: string, avatarId?: string) {
+    const cleanPin = pin.trim().toUpperCase();
+    const session = store.db.gameSessions.find((s) => s.pin.toUpperCase() === cleanPin);
     if (!session) throw new Error('Game PIN tidak ditemukan.');
     if (session.status === 'finished' || session.status === 'cancelled') {
       throw new Error('Sesi game ini sudah berakhir.');
@@ -538,10 +583,16 @@ export class GameEngine {
       }
     }
 
+    const cleanAvatarId =
+      typeof avatarId === 'string' && avatarId.trim().length > 0
+        ? avatarId.trim().slice(0, 32)
+        : 'mochi-cat';
+
     const participant: Participant = {
       id: `part_${crypto.randomBytes(6).toString('hex')}`,
       sessionId: session.id,
       nickname: finalNick,
+      avatarId: cleanAvatarId,
       teamId: assignedTeamId,
       score: 0,
       correctCount: 0,
@@ -578,7 +629,8 @@ export class GameEngine {
   }
 
   reconnectPlayer(pin: string, rawToken: string) {
-    const session = store.db.gameSessions.find((s) => s.pin === pin.trim());
+    const cleanPin = pin.trim().toUpperCase();
+    const session = store.db.gameSessions.find((s) => s.pin.toUpperCase() === cleanPin);
     if (!session) throw new Error('Sesi game tidak ditemukan.');
 
     const tokenHash = hashToken(rawToken);
@@ -613,14 +665,17 @@ export class GameEngine {
     if (session.status !== 'waiting') {
       throw new Error('Game hanya bisa dimulai dari status waiting.');
     }
+    const countdownMs = 3800;
     session.currentQuestionIndex = 0;
     session.status = 'countdown';
+    session.countdownDurationMs = countdownMs;
+    session.countdownEndsAt = Date.now() + countdownMs;
     session.stateVersion += 1;
-    this.logEvent(session, 'GAME_STARTED', 'Host', 'Memulai hitungan mundur pertanyaan pertama');
+    this.logEvent(session, 'GAME_STARTED', 'Host', 'Memulai hitungan mundur 3-2-1 pertanyaan pertama');
     store.save();
     this.broadcastAll(session);
 
-    this.scheduleTransition(session, 2500, () => {
+    this.scheduleTransition(session, countdownMs, () => {
       this.activateCurrentQuestion(session);
     });
     return session;
@@ -697,14 +752,17 @@ export class GameEngine {
       this.finishGameInternal(session);
       return session;
     }
+    const countdownMs = 3600;
     session.currentQuestionIndex += 1;
     session.status = 'countdown';
+    session.countdownDurationMs = countdownMs;
+    session.countdownEndsAt = Date.now() + countdownMs;
     session.stateVersion += 1;
     this.logEvent(session, 'NEXT_QUESTION', 'Host', `Menuju soal ${session.currentQuestionIndex + 1}`);
     store.save();
     this.broadcastAll(session);
 
-    this.scheduleTransition(session, 1800, () => {
+    this.scheduleTransition(session, countdownMs, () => {
       this.activateCurrentQuestion(session);
     });
     return session;
@@ -760,6 +818,75 @@ export class GameEngine {
     return session;
   }
 
+  /** Replay or completely reset a session while keeping the exact same PIN & QR Code */
+  resetSession(
+    sessionId: string,
+    hostId: string,
+    options: { keepParticipants?: boolean } = {}
+  ): GameSession {
+    const session = this.requireHostSession(sessionId, hostId);
+    this.clearTimer(session.id);
+
+    const quiz = this.getQuizForSession(session);
+    if (quiz && quiz.questions.length > 0) {
+      const questionOrder = quiz.questions.map((q) => q.id);
+      if (quiz.shuffleQuestions) shuffleArray(questionOrder);
+      session.questionOrder = questionOrder;
+
+      const optionOrders: Record<string, string[]> = {};
+      for (const q of quiz.questions) {
+        const oids = q.options.map((o) => o.id);
+        if (quiz.shuffleOptions) shuffleArray(oids);
+        optionOrders[q.id] = oids;
+      }
+      session.optionOrders = optionOrders;
+      session.quizTitle = quiz.title;
+    }
+
+    session.status = 'waiting';
+    session.currentQuestionIndex = 0;
+    session.questionStartedAt = undefined;
+    session.questionDeadlineAt = undefined;
+    session.countdownEndsAt = undefined;
+    session.countdownDurationMs = undefined;
+    session.pausedRemainingMs = undefined;
+    session.finishedAt = undefined;
+    session.answers = [];
+
+    if (options.keepParticipants) {
+      for (const p of session.participants) {
+        p.score = 0;
+        p.correctCount = 0;
+        p.totalResponseMs = 0;
+        p.streak = 0;
+      }
+      this.logEvent(
+        session,
+        'GAME_REPLAYED',
+        'Host',
+        `Replay sesi dengan PIN ${session.pin} (peserta dipertahankan, skor direset)`
+      );
+    } else {
+      session.participants = [];
+      for (const t of store.db.participantTokens) {
+        if (t.sessionId === session.id) {
+          t.revoked = true;
+        }
+      }
+      this.logEvent(
+        session,
+        'GAME_RESET',
+        'Host',
+        `Reset total sesi dengan PIN ${session.pin} (waiting room dikosongkan)`
+      );
+    }
+
+    session.stateVersion += 1;
+    store.save();
+    this.broadcastAll(session);
+    return session;
+  }
+
   private finishGameInternal(session: GameSession): void {
     session.status = 'finished';
     session.stateVersion += 1;
@@ -772,11 +899,18 @@ export class GameEngine {
   updateDisplaySettings(
     sessionId: string,
     hostId: string,
-    settings: { leaderboardTopN?: number; showLeaderboardOnDisplay?: boolean }
+    settings: {
+      leaderboardTopN?: number;
+      podiumWinnerCount?: number;
+      showLeaderboardOnDisplay?: boolean;
+    }
   ): GameSession {
     const session = this.requireHostSession(sessionId, hostId);
     if (typeof settings.leaderboardTopN === 'number' && settings.leaderboardTopN >= 1) {
       session.leaderboardTopN = Math.min(500, Math.floor(settings.leaderboardTopN));
+    }
+    if (typeof settings.podiumWinnerCount === 'number' && settings.podiumWinnerCount >= 1) {
+      session.podiumWinnerCount = Math.min(20, Math.floor(settings.podiumWinnerCount));
     }
     if (typeof settings.showLeaderboardOnDisplay === 'boolean') {
       session.showLeaderboardOnDisplay = settings.showLeaderboardOnDisplay;
@@ -793,7 +927,8 @@ export class GameEngine {
     questionId: string;
     optionId: string;
   }) {
-    const session = store.db.gameSessions.find((s) => s.pin === params.pin.trim());
+    const cleanPin = params.pin.trim().toUpperCase();
+    const session = store.db.gameSessions.find((s) => s.pin.toUpperCase() === cleanPin);
     if (!session) throw new Error('Sesi game tidak ditemukan.');
 
     const tokenHash = hashToken(params.rawToken);
@@ -892,12 +1027,20 @@ export class GameEngine {
       this.broadcastChannels(session, ['host', 'display']);
     }
 
+    const isRevealedNow = session.status !== 'question';
+
     return {
       alreadySubmitted: false,
       answer: {
         optionId: answer.optionId,
         submitted: true,
         responseMs: answer.responseMs,
+        ...(isRevealedNow
+          ? {
+              isCorrect: answer.isCorrect,
+              pointsAwarded: answer.pointsAwarded,
+            }
+          : {}),
       },
     };
   }

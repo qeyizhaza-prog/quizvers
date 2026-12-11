@@ -73,6 +73,20 @@ export interface AiQualityReport {
   notes: string;
 }
 
+export type MediaLayout = 'top' | 'left' | 'right' | 'background';
+export type MediaSize = 'sm' | 'md' | 'lg';
+export type MediaFit = 'contain' | 'cover';
+
+export interface QuestionMediaDisplay {
+  layout: MediaLayout;
+  size: MediaSize;
+  fit: MediaFit;
+  caption?: string;
+  showOnDisplay?: boolean;
+  showOnPlayer?: boolean;
+  blurUntilReveal?: boolean;
+}
+
 export interface Question {
   id: string;
   text: string;
@@ -84,6 +98,7 @@ export interface Question {
   maxSpeedBonus: number;
   explanation: string;
   mediaUrl?: string;
+  mediaDisplay?: QuestionMediaDisplay;
   options: QuestionOption[];
   aiQc?: AiQualityReport;
   approved?: boolean;
@@ -100,6 +115,7 @@ export interface SafeQuestion {
   basePoints: number;
   maxSpeedBonus: number;
   mediaUrl?: string;
+  mediaDisplay?: QuestionMediaDisplay;
   options: SafeQuestionOption[];
 }
 
@@ -136,6 +152,7 @@ export interface Participant {
   id: string;
   sessionId: string;
   nickname: string;
+  avatarId?: string;
   teamId?: string;
   score: number;
   correctCount: number;
@@ -171,6 +188,7 @@ export interface GameEventLog {
 export interface GameSession {
   id: string;
   pin: string;
+  isBookedPin?: boolean;
   quizId: string;
   quizTitle: string;
   hostId: string;
@@ -186,8 +204,11 @@ export interface GameSession {
   optionOrders: Record<string, string[]>;
   questionStartedAt?: number;
   questionDeadlineAt?: number;
+  countdownEndsAt?: number;
+  countdownDurationMs?: number;
   pausedRemainingMs?: number;
   leaderboardTopN: number;
+  podiumWinnerCount?: number;
   showLeaderboardOnDisplay: boolean;
   tournamentId?: string;
   tournamentRoundId?: string;
@@ -203,6 +224,7 @@ export interface LeaderboardEntry {
   rank: number;
   participantId: string;
   nickname: string;
+  avatarId?: string;
   teamId?: string;
   teamName?: string;
   teamColor?: string;
@@ -286,6 +308,25 @@ export interface DocumentRecord {
   createdAt: string;
 }
 
+export interface AiTokenUsage {
+  promptTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export interface AiQuotaSummary {
+  dailyLimit: number;
+  usedToday: number;
+  remainingToday: number;
+  monthlyLimit: number;
+  usedThisMonth: number;
+  remainingThisMonth: number;
+  tokensToday: AiTokenUsage;
+  tokensTotal: AiTokenUsage;
+  lastGenerationTokens?: AiTokenUsage;
+  resetDate: string;
+}
+
 export interface AiGenerationRecord {
   id: string;
   hostId: string;
@@ -295,6 +336,9 @@ export interface AiGenerationRecord {
   difficulty: DifficultyLevel;
   requestedCount: number;
   generatedCount: number;
+  promptTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
   status: 'success' | 'error';
   createdAt: string;
 }

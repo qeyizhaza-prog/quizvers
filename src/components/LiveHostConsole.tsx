@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bookmark,
   Check,
+  CheckCircle2,
   Copy,
   Eye,
   EyeOff,
@@ -10,6 +12,7 @@ import {
   Pause,
   Play,
   QrCode,
+  RotateCcw,
   SkipForward,
   Trophy,
   Users,
@@ -19,14 +22,20 @@ import type {
   GameMode,
   GameSession,
   PlanEntitlements,
+  QuestionMediaDisplay,
   Quiz,
   TeamAggregation,
 } from '../types/quizverse';
 import { apiFetch, buildWsUrl, getHostAuthToken, OPTION_VISUALS } from '../lib/api';
+import { CuteAvatar, getDeterministicAvatarId } from './CuteAvatars';
+import { AudioToggleButton, FestiveCountdown, FinalistPodium } from './GameEffects';
+import { QuestionWithMedia } from './QuestionMedia';
+import { soundEngine } from '../lib/soundEngine';
 
 interface LiveHostState {
   sessionId: string;
   pin: string;
+  isBookedPin?: boolean;
   quizTitle: string;
   mode: GameMode;
   teamAggregation: TeamAggregation;
@@ -38,8 +47,11 @@ interface LiveHostState {
   totalQuestions: number;
   questionStartedAt?: number;
   questionDeadlineAt?: number;
+  countdownEndsAt?: number;
+  countdownDurationMs?: number;
   pausedRemainingMs?: number;
   leaderboardTopN: number;
+  podiumWinnerCount?: number;
   showLeaderboardOnDisplay: boolean;
   participantCount: number;
   connectedCount: number;
@@ -51,6 +63,8 @@ interface LiveHostState {
     durationSec: number;
     basePoints: number;
     maxSpeedBonus: number;
+    mediaUrl?: string;
+    mediaDisplay?: QuestionMediaDisplay;
     options: Array<{ id: string; text: string }>;
   } | null;
   correctOptionId?: string;
@@ -59,6 +73,7 @@ interface LiveHostState {
     rank: number;
     participantId: string;
     nickname: string;
+    avatarId?: string;
     teamName?: string;
     teamColor?: string;
     score: number;
@@ -81,6 +96,7 @@ interface LiveHostState {
 interface SessionSummaryItem {
   id: string;
   pin: string;
+  isBookedPin?: boolean;
   quizTitle: string;
   mode: GameMode;
   status: GameSession['status'];
@@ -106,6 +122,7 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
   const [activeState, setActiveState] = useState<LiveHostState | null>(null);
   const [qrData, setQrData] = useState<{ joinUrl: string; svg: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedJoinPinUrl, setCopiedJoinPinUrl] = useState(false);
 
   // Setup Form State
   const [quizId, setQuizId] = useState(preselectedQuizId || quizzes[0]?.id || '');
@@ -113,6 +130,8 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
   const [teamAggregation, setTeamAggregation] = useState<TeamAggregation>('average');
   const [answerStyle, setAnswerStyle] = useState<AnswerStyle>('abcd');
   const [leaderboardTopN, setLeaderboardTopN] = useState(10);
+  const [podiumWinnerCount, setPodiumWinnerCount] = useState(3);
+  const [bookedPin, setBookedPin] = useState('');
   const [teamNamesText, setTeamNamesText] = useState('Tim Merah, Tim Biru, Tim Emas, Tim Hijau');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -120,6 +139,9 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
   // Countdown tick
   const [remainingSec, setRemainingSec] = useState<number>(0);
   const wsRef = useRef<WebSocket | null>(null);
+  const prevStatusRef = useRef<GameSession['status'] | null>(null);
+  const prevParticipantCountRef = useRef<number>(0);
+  const lastTickSecRef = useRef<number>(-1);
 
   const loadSessions = async () => {
     try {
@@ -197,6 +219,61 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
     return () => clearInterval(id);
   }, [activeState?.status, activeState?.questionDeadlineAt, activeState?.pausedRemainingMs]);
 
+  // Audio cues for Live Host Console
+  useEffect(() => {
+    return () => {
+      soundEngine.setBgm('none');
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activeState) {
+      prevStatusRef.current = null;
+      prevParticipantCountRef.current = 0;
+      soundEngine.setBgm('none');
+      return;
+    }
+    if (
+      activeState.status === 'waiting' &&
+      prevParticipantCountRef.current > 0 &&
+      activeState.participantCount > prevParticipantCountRef.current
+    ) {
+      soundEngine.playJoin();
+    }
+    prevParticipantCountRef.current = activeState.participantCount;
+
+    if (prevStatusRef.current !== activeState.status) {
+      prevStatusRef.current = activeState.status;
+      if (activeState.status === 'question') {
+        soundEngine.playQuestionStart();
+        soundEngine.setQuestionBgm(activeState.currentQuestionIndex);
+      } else if (activeState.status === 'reveal') {
+        soundEngine.setBgm('none');
+        soundEngine.playRevealHost();
+      } else if (activeState.status === 'leaderboard') {
+        soundEngine.setBgm('none');
+        soundEngine.playLeaderboard();
+      } else if (activeState.status === 'finished') {
+        soundEngine.startPodiumCelebration();
+      } else {
+        soundEngine.setBgm('none');
+      }
+    } else if (activeState.status === 'question') {
+      soundEngine.setQuestionBgm(activeState.currentQuestionIndex);
+    }
+  }, [activeState?.status, activeState?.participantCount, activeState?.currentQuestionIndex]);
+
+  useEffect(() => {
+    if (activeState?.status !== 'question') {
+      lastTickSecRef.current = -1;
+      return;
+    }
+    if (remainingSec > 0 && remainingSec <= 5 && remainingSec !== lastTickSecRef.current) {
+      lastTickSecRef.current = remainingSec;
+      soundEngine.playTimerTick(remainingSec <= 3);
+    }
+  }, [activeState?.status, remainingSec]);
+
   const handleCreateSession = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!quizId) {
@@ -218,10 +295,13 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
           teamAggregation,
           answerStyle,
           leaderboardTopN,
+          podiumWinnerCount,
+          bookedPin: bookedPin.trim() || undefined,
           teamNames,
         }),
       });
       setActiveState(res.session);
+      setBookedPin('');
       loadSessions();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal membuat sesi game.');
@@ -255,8 +335,23 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
     }
   };
 
+  const resetOrReplaySession = async (sessionId: string, keepParticipants: boolean) => {
+    setError(null);
+    try {
+      const res = await apiFetch<{ state: LiveHostState }>(`/api/games/${sessionId}/reset`, {
+        method: 'POST',
+        body: JSON.stringify({ keepParticipants }),
+      });
+      setActiveState(res.state);
+      loadSessions();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mereset / replay sesi.');
+    }
+  };
+
   const updateDisplayConfig = async (patch: {
     leaderboardTopN?: number;
+    podiumWinnerCount?: number;
     showLeaderboardOnDisplay?: boolean;
   }) => {
     if (!activeState) return;
@@ -281,6 +376,13 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
     setTimeout(() => setCopied(false), 1800);
   };
 
+  const copyPinPortalUrl = () => {
+    const base = qrData?.joinUrl ? new URL(qrData.joinUrl).origin : window.location.origin;
+    navigator.clipboard.writeText(`${base}/join`);
+    setCopiedJoinPinUrl(true);
+    setTimeout(() => setCopiedJoinPinUrl(false), 1800);
+  };
+
   if (activeState) {
     return (
       <div className="space-y-6">
@@ -298,8 +400,14 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
               {activeState.quizTitle}
             </h1>
             <div className="flex flex-wrap items-center gap-4 pt-1">
-              <div className="font-mono text-2xl font-bold tracking-widest text-blue-400 tabular-nums">
-                PIN {activeState.pin}
+              <div className="font-mono text-2xl font-bold tracking-widest text-blue-400 tabular-nums inline-flex items-center gap-2">
+                <span>PIN {activeState.pin}</span>
+                {activeState.isBookedPin && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 text-[10px] font-sans font-bold tracking-normal inline-flex items-center gap-1">
+                    <Bookmark className="w-3 h-3" />
+                    PIN Terbooking
+                  </span>
+                )}
               </div>
               <button
                 type="button"
@@ -309,8 +417,21 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
                 {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                 {copied ? 'Link Disalin' : 'Salin Link Join'}
               </button>
+              <button
+                type="button"
+                onClick={copyPinPortalUrl}
+                className="px-3 py-1.5 text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                title="Salin link khusus halaman masukkan PIN (/join)"
+              >
+                {copiedJoinPinUrl ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                {copiedJoinPinUrl ? 'Link /join Disalin' : 'Salin Link /join (PIN)'}
+              </button>
               <a
-                href={`/?pin=${activeState.pin}`}
+                href={`/join?pin=${activeState.pin}`}
                 target="_blank"
                 rel="noreferrer"
                 className="px-3 py-1.5 text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg inline-flex items-center gap-1.5"
@@ -322,6 +443,7 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
+            <AudioToggleButton variant="dark" />
             <button
               type="button"
               onClick={() => onOpenPresentation(activeState.pin)}
@@ -421,10 +543,50 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
                 Akhiri Sesi
               </button>
             )}
+            {activeState.status !== 'waiting' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => resetOrReplaySession(activeState.sessionId, true)}
+                  className="px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  title="Ulangi kuis dari awal dengan PIN & peserta yang sama (skor direset ke 0)"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Replay (Reset Skor)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => resetOrReplaySession(activeState.sessionId, false)}
+                  className="px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  title="Kosongkan peserta & skor, kembali ke Waiting Room dengan PIN & QR Code yang sama"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset Total (PIN Sama)
+                </button>
+              </>
+            )}
           </div>
 
           {/* Finalist / Leaderboard Controls */}
           <div className="flex flex-wrap items-center gap-3 text-xs">
+            <label className="flex items-center gap-2 text-slate-700 font-medium">
+              <span>Juara Podium:</span>
+              <select
+                value={activeState.podiumWinnerCount ?? 3}
+                onChange={(e) => updateDisplayConfig({ podiumWinnerCount: Number(e.target.value) })}
+                className="px-2.5 py-1.5 bg-amber-50 border border-amber-300 text-amber-950 font-semibold rounded-md font-mono"
+              >
+                <option value={1}>1 Juara</option>
+                <option value={2}>2 Juara</option>
+                <option value={3}>3 Juara (Default)</option>
+                <option value={4}>4 Juara</option>
+                <option value={5}>5 Juara</option>
+                <option value={6}>6 Juara</option>
+                <option value={8}>8 Juara</option>
+                <option value={10}>10 Juara</option>
+              </select>
+            </label>
+
             <label className="flex items-center gap-2 text-slate-700 font-medium">
               <span>Top N Display:</span>
               <select
@@ -468,7 +630,27 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Active Question / QR Stage */}
           <div className="lg:col-span-7 space-y-6">
-            {activeState.status === 'waiting' && qrData ? (
+            {activeState.status === 'countdown' ? (
+              <FestiveCountdown
+                countdownEndsAt={activeState.countdownEndsAt}
+                countdownDurationMs={activeState.countdownDurationMs}
+                serverNow={activeState.serverNow}
+                questionNumber={activeState.currentQuestionIndex + 1}
+                totalQuestions={activeState.totalQuestions}
+                isOpening={activeState.currentQuestionIndex === 0}
+                compact
+                playAudio
+              />
+            ) : activeState.status === 'finished' ? (
+              <div className="bg-slate-950 rounded-2xl p-5 border border-slate-800">
+                <FinalistPodium
+                  leaderboard={activeState.leaderboard}
+                  quizTitle={activeState.quizTitle}
+                  winnerCount={activeState.podiumWinnerCount ?? 3}
+                  compact
+                />
+              </div>
+            ) : activeState.status === 'waiting' && qrData ? (
               <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row items-center gap-6">
                 <div
                   className="p-3 bg-white border border-slate-200 rounded-xl shrink-0"
@@ -510,9 +692,42 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
                   </div>
                 </div>
 
-                <h2 className="font-display text-xl font-bold text-slate-950">
-                  {activeState.question.text}
-                </h2>
+                <QuestionWithMedia
+                  text={activeState.question.text}
+                  mediaUrl={activeState.question.mediaUrl}
+                  mediaDisplay={activeState.question.mediaDisplay}
+                  surface="host"
+                  isRevealed={activeState.status === 'reveal'}
+                />
+
+                {/* Highlighted Correct Answer Banner for Host */}
+                {(() => {
+                  const correctIdx = activeState.question.options.findIndex(
+                    (o) => o.id === activeState.correctOptionId
+                  );
+                  const correctOpt =
+                    correctIdx >= 0 ? activeState.question.options[correctIdx] : null;
+                  if (!correctOpt) return null;
+                  const letter = OPTION_VISUALS[correctIdx % OPTION_VISUALS.length].letter;
+                  return (
+                    <div className="p-3.5 rounded-xl bg-emerald-50 border-2 border-emerald-400 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                            Kunci Jawaban Benar (Khusus Host)
+                          </p>
+                          <p className="text-sm font-bold text-emerald-950 truncate">
+                            {letter}. {correctOpt.text}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-full bg-emerald-600 text-white text-[11px] font-bold shrink-0">
+                        BENAR
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 <div className="space-y-2.5">
                   {activeState.question.options.map((opt, idx) => {
@@ -526,17 +741,25 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
                       <div
                         key={opt.id}
                         className={`p-3 rounded-lg border ${
-                          isCorrect ? 'border-emerald-400 bg-emerald-50/50' : 'border-slate-200 bg-slate-50/40'
+                          isCorrect
+                            ? 'border-emerald-500 bg-emerald-50/80 ring-1 ring-emerald-300'
+                            : 'border-slate-200 bg-slate-50/40'
                         }`}
                       >
-                        <div className="flex items-center justify-between text-sm">
-                          <span className="font-medium text-slate-900">
-                            <span className="font-mono font-bold mr-2">
+                        <div className="flex items-center justify-between gap-2 text-sm">
+                          <span className="font-medium text-slate-900 flex items-center gap-2">
+                            <span className="font-mono font-bold">
                               {OPTION_VISUALS[idx % OPTION_VISUALS.length].letter}.
                             </span>
-                            {opt.text}
+                            <span>{opt.text}</span>
+                            {isCorrect && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                                <Check className="w-3 h-3" />
+                                Jawaban Benar
+                              </span>
+                            )}
                           </span>
-                          <span className="font-mono text-xs text-slate-600 tabular-nums">
+                          <span className="font-mono text-xs text-slate-600 tabular-nums shrink-0">
                             {count} ({pct}%)
                           </span>
                         </div>
@@ -588,10 +811,17 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
                             {entry.rank}
                           </td>
                           <td className="py-2.5 pr-3 font-medium text-slate-900">
-                            {entry.nickname}
-                            {entry.teamName && (
-                              <span className="text-xs text-slate-500 ml-2">· {entry.teamName}</span>
-                            )}
+                            <div className="flex items-center gap-2.5">
+                              <CuteAvatar
+                                avatarId={entry.avatarId || getDeterministicAvatarId(entry.nickname)}
+                                size={28}
+                                showCrown={entry.rank === 1}
+                              />
+                              <span>{entry.nickname}</span>
+                              {entry.teamName && (
+                                <span className="text-xs text-slate-500">· {entry.teamName}</span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2.5 pr-3 text-right font-mono text-xs tabular-nums">
                             {entry.correctCount}
@@ -623,13 +853,19 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
                 ) : (
                   (activeState.participants || []).map((p) => (
                     <div key={p.id} className="py-2.5 flex items-center justify-between text-xs">
-                      <div>
-                        <span className="font-semibold text-slate-900">{p.nickname}</span>
-                        {p.reconnectCount > 0 && (
-                          <span className="ml-2 text-blue-600 font-mono">
-                            (reconnect {p.reconnectCount}x)
-                          </span>
-                        )}
+                      <div className="flex items-center gap-2.5">
+                        <CuteAvatar
+                          avatarId={p.avatarId || getDeterministicAvatarId(p.nickname)}
+                          size={28}
+                        />
+                        <div>
+                          <span className="font-semibold text-slate-900">{p.nickname}</span>
+                          {p.reconnectCount > 0 && (
+                            <span className="ml-2 text-blue-600 font-mono">
+                              (reconnect {p.reconnectCount}x)
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <span className={p.connected ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
                         {p.connected ? 'Terhubung' : 'Terputus'}
@@ -696,6 +932,24 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
             </select>
           </div>
 
+          <div className="p-3.5 rounded-lg bg-amber-50/70 border border-amber-200 space-y-1.5">
+            <label className="flex items-center gap-1.5 text-xs font-semibold text-amber-950">
+              <Bookmark className="w-3.5 h-3.5 text-amber-600" />
+              Booking PIN Khusus (Opsional)
+            </label>
+            <input
+              type="text"
+              maxLength={8}
+              value={bookedPin}
+              onChange={(e) => setBookedPin(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+              placeholder="Kosongkan = acak, atau isi misal: 888999 / QUIZ01"
+              className="w-full px-3 py-2 bg-white border border-amber-300 focus:border-amber-500 focus:outline-none rounded-lg text-sm font-mono tracking-widest uppercase"
+            />
+            <p className="text-[11px] text-amber-800">
+              PIN yang dibooking bisa dicetak QR-nya lebih dulu, lalu di-<strong>Replay</strong> atau <strong>Reset</strong> berkali-kali.
+            </p>
+          </div>
+
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Mode Permainan</label>
@@ -750,18 +1004,51 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
             </div>
           )}
 
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Jumlah Finalis / Leaderboard Display (Top N)
+          <div className="p-3.5 rounded-lg bg-amber-50/70 border border-amber-200 space-y-1.5">
+            <label className="flex items-center gap-1.5 text-xs font-semibold text-amber-950">
+              <Bookmark className="w-3.5 h-3.5 text-amber-600" />
+              Booking PIN Khusus (Opsional)
             </label>
             <input
-              type="number"
-              min={1}
-              max={500}
-              value={leaderboardTopN}
-              onChange={(e) => setLeaderboardTopN(Number(e.target.value))}
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-sm font-mono tabular-nums"
+              type="text"
+              maxLength={8}
+              value={bookedPin}
+              onChange={(e) => setBookedPin(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+              placeholder="Kosongkan = acak, atau isi misal: 888999 / QUIZ01"
+              className="w-full px-3 py-2 bg-white border border-amber-300 focus:border-amber-500 focus:outline-none rounded-lg text-sm font-mono tracking-widest uppercase"
             />
+            <p className="text-[11px] text-amber-800">
+              PIN yang dibooking bisa dicetak QR-nya lebih dulu, lalu di-<strong>Replay</strong> atau <strong>Reset</strong> berkali-kali.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Jumlah Juara Podium (Default 3)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={podiumWinnerCount}
+                onChange={(e) => setPodiumWinnerCount(Math.max(1, Math.min(20, Number(e.target.value) || 3)))}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-sm font-mono tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Leaderboard Display (Top N)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={500}
+                value={leaderboardTopN}
+                onChange={(e) => setLeaderboardTopN(Number(e.target.value))}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-lg text-sm font-mono tabular-nums"
+              />
+            </div>
           </div>
 
           {error && (
@@ -792,8 +1079,14 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
               {sessions.map((s) => (
                 <div key={s.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
-                    <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                       <span className="font-mono font-bold text-slate-900">PIN {s.pin}</span>
+                      {s.isBookedPin && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold inline-flex items-center gap-1">
+                          <Bookmark className="w-2.5 h-2.5" />
+                          Booked
+                        </span>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span className="capitalize">{s.mode}</span>
                       <span aria-hidden="true">·</span>
@@ -804,7 +1097,18 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
                     <p className="font-semibold text-sm text-slate-900 mt-0.5">{s.quizTitle}</p>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {s.status !== 'waiting' && (
+                      <button
+                        type="button"
+                        onClick={() => resetOrReplaySession(s.id, false)}
+                        className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-semibold rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                        title="Reset sesi ke Waiting Room dengan PIN yang sama"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Reset & Pakai Lagi
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => openExistingSession(s.id)}

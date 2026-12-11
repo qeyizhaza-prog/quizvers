@@ -1,7 +1,9 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import crypto from 'crypto';
+import dotenv from 'dotenv';
 import JSZip from 'jszip';
 import type {
+  AiTokenUsage,
   DifficultyLevel,
   LanguageCode,
   Question,
@@ -9,20 +11,167 @@ import type {
   QuestionType,
 } from '../src/types/quizverse.ts';
 
+function extractTokenUsage(response: {
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  };
+}): AiTokenUsage {
+  const promptTokens = Number(response.usageMetadata?.promptTokenCount) || 0;
+  const outputTokens = Number(response.usageMetadata?.candidatesTokenCount) || 0;
+  const totalTokens = Number(response.usageMetadata?.totalTokenCount) || promptTokens + outputTokens;
+  return { promptTokens, outputTokens, totalTokens };
+}
+
+const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+const GROQ_PREFERRED_MODELS = [
+  'llama-3.3-70b-versatile',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3-32b',
+  'llama-3.1-8b-instant',
+];
+let cachedGroqModel: string | null = null;
+
+async function resolveGroqModel(apiKey: string): Promise<string> {
+  const envModel = process.env.GROQ_MODEL?.trim();
+  if (envModel) return envModel;
+  if (cachedGroqModel) return cachedGroqModel;
+
+  try {
+    const resp = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as { data?: Array<{ id: string }> };
+      const available = (data.data || []).map((m) => m.id);
+      for (const preferred of GROQ_PREFERRED_MODELS) {
+        if (available.includes(preferred)) {
+          cachedGroqModel = preferred;
+          return preferred;
+        }
+      }
+      // Fallback: pick first text/chat LLM (skip whisper, tts, guard, prompt-guard, compound-mini)
+      const fallback = available.find((id) => {
+        const lower = id.toLowerCase();
+        return (
+          !lower.includes('whisper') &&
+          !lower.includes('tts') &&
+          !lower.includes('guard') &&
+          !lower.includes('orpheus') &&
+          !lower.includes('playai')
+        );
+      });
+      if (fallback) {
+        cachedGroqModel = fallback;
+        return fallback;
+      }
+    }
+  } catch {
+    // ignore discovery error and fall back
+  }
+  return 'llama-3.1-8b-instant';
+}
+
+const GROQ_JSON_SCHEMA_HINT = `Return strictly a JSON object with this exact shape:
+{
+  "questions": [
+    {
+      "text": "string",
+      "type": "multiple_choice" | "true_false",
+      "category": "string",
+      "difficulty": "easy" | "medium" | "hard" | "expert",
+      "explanation": "string",
+      "options": [{ "text": "string", "isCorrect": true | false }],
+      "aiQc": {
+        "sourceRelevance": "pass" | "review",
+        "answerKeyValid": true,
+        "ambiguityCheck": "clear" | "possible_ambiguity",
+        "explanationConsistent": true,
+        "difficultyMatch": true,
+        "notes": "string"
+      }
+    }
+  ]
+}`;
+
+function getGroqApiKey(): string | null {
+  dotenv.config({ override: true });
+  const key = process.env.GROQ_API_KEY?.trim();
+  if (!key || key === 'PASTE_GROQ_API_KEY_DISINI' || key === 'MY_GROQ_API_KEY') {
+    return null;
+  }
+  return key;
+}
+
+async function callGroqJson(
+  systemInstruction: string,
+  userPrompt: string
+): Promise<{ questions: RawGeneratedQuestion[]; tokenUsage: AiTokenUsage }> {
+  const apiKey = getGroqApiKey();
+  if (!apiKey) {
+    throw new Error('GROQ_API_KEY belum dikonfigurasi di file .env.');
+  }
+  const model = await resolveGroqModel(apiKey);
+  const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0.6,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: `${systemInstruction}\n\n${GROQ_JSON_SCHEMA_HINT}` },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+  });
+
+  if (!resp.ok) {
+    cachedGroqModel = null;
+    const errText = await resp.text();
+    throw new Error(`Groq API error (${resp.status}, model=${model}): ${errText}`);
+  }
+
+  const data = (await resp.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      total_tokens?: number;
+    };
+  };
+
+  const content = (data.choices?.[0]?.message?.content || '{"questions":[]}').trim();
+  const parsed = JSON.parse(content) as { questions?: RawGeneratedQuestion[] };
+  const promptTokens = Number(data.usage?.prompt_tokens) || 0;
+  const outputTokens = Number(data.usage?.completion_tokens) || 0;
+  const totalTokens = Number(data.usage?.total_tokens) || promptTokens + outputTokens;
+
+  return {
+    questions: Array.isArray(parsed.questions) ? parsed.questions : [],
+    tokenUsage: { promptTokens, outputTokens, totalTokens },
+  };
+}
+
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  dotenv.config({ override: true });
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY' || apiKey === 'PASTE_API_KEY_ANDA_DISINI') {
     throw new Error(
-      'GEMINI_API_KEY belum dikonfigurasi di server. Silakan atur GEMINI_API_KEY di panel Settings > Secrets.'
+      'API Key AI belum dikonfigurasi. Isi GROQ_API_KEY (gratis di console.groq.com/keys) atau GEMINI_API_KEY di file .env.'
     );
   }
+  const isVertexExpressKey = apiKey.startsWith('AQ.');
   return new GoogleGenAI({
     apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
+    ...(isVertexExpressKey ? { vertexai: true } : {}),
   });
 }
 
@@ -162,8 +311,7 @@ export async function generateQuizFromTopic(params: {
   durationSec: number;
   basePoints: number;
   maxSpeedBonus: number;
-}): Promise<Question[]> {
-  const ai = getGeminiClient();
+}): Promise<{ questions: Question[]; tokenUsage: AiTokenUsage }> {
   const langLabel = params.language === 'id' ? 'Indonesian (Bahasa Indonesia)' : 'English';
   const typeInstruction =
     params.questionType === 'mixed'
@@ -182,12 +330,24 @@ Strict Quality Control requirements:
 - Provide a clear factual explanation matching the correct option.
 - Populate aiQc verifying sourceRelevance, answerKeyValid, ambiguityCheck, explanationConsistent, difficultyMatch, and concise notes.`;
 
+  const sysInst =
+    'You are the QUIZVERSE AI Quiz Studio engine. Output strictly valid JSON matching the schema, with zero markdown wrappers.';
+
+  if (getGroqApiKey()) {
+    const groqRes = await callGroqJson(sysInst, prompt);
+    const questions = normalizeGeneratedQuestions(groqRes.questions, {
+      ...params,
+      source: 'ai_topic',
+    });
+    return { questions, tokenUsage: groqRes.tokenUsage };
+  }
+
+  const ai = getGeminiClient();
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: GEMINI_MODEL,
     contents: prompt,
     config: {
-      systemInstruction:
-        'You are the QUIZVERSE AI Quiz Studio engine. Output strictly valid JSON matching the schema, with zero markdown wrappers.',
+      systemInstruction: sysInst,
       responseMimeType: 'application/json',
       responseSchema: QUESTION_BATCH_SCHEMA,
     },
@@ -196,10 +356,11 @@ Strict Quality Control requirements:
   const parsed = JSON.parse((response.text || '{"questions":[]}').trim()) as {
     questions: RawGeneratedQuestion[];
   };
-  return normalizeGeneratedQuestions(parsed.questions || [], {
+  const questions = normalizeGeneratedQuestions(parsed.questions || [], {
     ...params,
     source: 'ai_topic',
   });
+  return { questions, tokenUsage: extractTokenUsage(response) };
 }
 
 export async function extractDocumentText(params: {
@@ -260,8 +421,7 @@ export async function generateQuizFromDocument(params: {
   durationSec: number;
   basePoints: number;
   maxSpeedBonus: number;
-}): Promise<{ questions: Question[]; extractedPreview: string; wordCount: number }> {
-  const ai = getGeminiClient();
+}): Promise<{ questions: Question[]; extractedPreview: string; wordCount: number; tokenUsage: AiTokenUsage }> {
   const langLabel = params.language === 'id' ? 'Indonesian (Bahasa Indonesia)' : 'English';
   const typeInstruction =
     params.questionType === 'mixed'
@@ -276,7 +436,9 @@ Target difficulty: ${params.difficulty}.
 Format: ${typeInstruction}
 Ensure every question has exactly one correct option (isCorrect: true), clear explanation referencing the material, and complete aiQc evaluation.`;
 
-  let contents: Parameters<typeof ai.models.generateContent>[0]['contents'];
+  let contents:
+    | string
+    | { parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> };
   let preview = '';
   let wordCount = 0;
 
@@ -316,12 +478,29 @@ Ensure every question has exactly one correct option (isCorrect: true), clear ex
     throw new Error('Dokumen atau teks sumber harus disediakan.');
   }
 
+  const sysInst =
+    'You are the QUIZVERSE Document-to-Quiz extraction engine. Ground every question in the provided material and output valid JSON matching the schema.';
+
+  if (getGroqApiKey()) {
+    if (typeof contents !== 'string') {
+      throw new Error(
+        'Mode Groq mendukung file DOCX, PPTX, TXT, atau tempel teks langsung. Untuk PDF, silakan salin teksnya ke kotak teks materi.'
+      );
+    }
+    const groqRes = await callGroqJson(sysInst, contents);
+    const questions = normalizeGeneratedQuestions(groqRes.questions, {
+      ...params,
+      source: 'ai_document',
+    });
+    return { questions, extractedPreview: preview, wordCount, tokenUsage: groqRes.tokenUsage };
+  }
+
+  const ai = getGeminiClient();
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: GEMINI_MODEL,
     contents,
     config: {
-      systemInstruction:
-        'You are the QUIZVERSE Document-to-Quiz extraction engine. Ground every question in the provided material and output valid JSON matching the schema.',
+      systemInstruction: sysInst,
       responseMimeType: 'application/json',
       responseSchema: QUESTION_BATCH_SCHEMA,
     },
@@ -335,7 +514,7 @@ Ensure every question has exactly one correct option (isCorrect: true), clear ex
     source: 'ai_document',
   });
 
-  return { questions, extractedPreview: preview, wordCount };
+  return { questions, extractedPreview: preview, wordCount, tokenUsage: extractTokenUsage(response) };
 }
 
 export async function generateVariationsFromBank(params: {
@@ -347,8 +526,7 @@ export async function generateVariationsFromBank(params: {
   durationSec: number;
   basePoints: number;
   maxSpeedBonus: number;
-}): Promise<Question[]> {
-  const ai = getGeminiClient();
+}): Promise<{ questions: Question[]; tokenUsage: AiTokenUsage }> {
   const langLabel = params.language === 'id' ? 'Indonesian (Bahasa Indonesia)' : 'English';
   const seedSummary = params.sourceItems
     .map(
@@ -364,12 +542,29 @@ Each multiple_choice question should have ${params.optionCount} options and exac
 Seed Questions:
 ${seedSummary}`;
 
+  const sysInst =
+    'You are the QUIZVERSE Question Bank variation generator. Output valid JSON matching the schema.';
+
+  if (getGroqApiKey()) {
+    const groqRes = await callGroqJson(sysInst, prompt);
+    const questions = normalizeGeneratedQuestions(groqRes.questions, {
+      difficulty: params.difficulty,
+      questionType: 'multiple_choice',
+      optionCount: params.optionCount,
+      durationSec: params.durationSec,
+      basePoints: params.basePoints,
+      maxSpeedBonus: params.maxSpeedBonus,
+      source: 'question_bank',
+    });
+    return { questions, tokenUsage: groqRes.tokenUsage };
+  }
+
+  const ai = getGeminiClient();
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: GEMINI_MODEL,
     contents: prompt,
     config: {
-      systemInstruction:
-        'You are the QUIZVERSE Question Bank variation generator. Output valid JSON matching the schema.',
+      systemInstruction: sysInst,
       responseMimeType: 'application/json',
       responseSchema: QUESTION_BATCH_SCHEMA,
     },
@@ -379,7 +574,7 @@ ${seedSummary}`;
     questions: RawGeneratedQuestion[];
   };
 
-  return normalizeGeneratedQuestions(parsed.questions || [], {
+  const questions = normalizeGeneratedQuestions(parsed.questions || [], {
     difficulty: params.difficulty,
     questionType: 'multiple_choice',
     optionCount: params.optionCount,
@@ -388,4 +583,5 @@ ${seedSummary}`;
     maxSpeedBonus: params.maxSpeedBonus,
     source: 'question_bank',
   });
+  return { questions, tokenUsage: extractTokenUsage(response) };
 }

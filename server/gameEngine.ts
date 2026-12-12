@@ -298,7 +298,20 @@ export class GameEngine {
     return dist;
   }
 
+  /** Lazily advance countdown/question timers when running in serverless mode (e.g. Vercel) */
+  syncTimersIfExpired(session: GameSession): void {
+    const now = Date.now();
+    if (session.status === 'countdown' && session.countdownEndsAt && now >= session.countdownEndsAt) {
+      this.activateCurrentQuestion(session);
+      return;
+    }
+    if (session.status === 'question' && session.questionDeadlineAt && now >= session.questionDeadlineAt) {
+      this.revealQuestionInternal(session, 'Timer habis');
+    }
+  }
+
   buildSafeStatePayload(session: GameSession, channel: WsChannel, participantId?: string) {
+    this.syncTimersIfExpired(session);
     const currentQuestion = this.getCurrentQuestion(session);
     const isRevealOrAfter = session.status === 'reveal' || session.status === 'leaderboard' || session.status === 'finished';
 
@@ -656,6 +669,33 @@ export class GameEngine {
     return {
       session,
       participant,
+      state: this.buildSafeStatePayload(session, 'player', participant.id),
+    };
+  }
+
+  /** Read-only player state snapshot for live polling fallback (does not increment reconnectCount) */
+  getPlayerState(pin: string, rawToken: string) {
+    const cleanPin = pin.trim().toUpperCase();
+    const session = store.db.gameSessions.find((s) => s.pin.toUpperCase() === cleanPin);
+    if (!session) throw new Error('Sesi game tidak ditemukan.');
+
+    const tokenHash = hashToken(rawToken);
+    const tokenRow = store.db.participantTokens.find(
+      (t) => t.sessionId === session.id && t.tokenHash === tokenHash && !t.revoked
+    );
+    if (!tokenRow || new Date(tokenRow.expiresAt).getTime() < Date.now()) {
+      throw new Error('Token sesi tidak valid atau sudah kadaluarsa.');
+    }
+
+    const participant = session.participants.find((p) => p.id === tokenRow.participantId);
+    if (!participant) {
+      throw new Error('Data peserta tidak ditemukan.');
+    }
+
+    participant.connected = true;
+    participant.lastSeenAt = new Date().toISOString();
+    return {
+      participantId: participant.id,
       state: this.buildSafeStatePayload(session, 'player', participant.id),
     };
   }

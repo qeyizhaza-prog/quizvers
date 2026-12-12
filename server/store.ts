@@ -540,26 +540,27 @@ class JsonStore {
   private supabaseEnabled = false;
 
   constructor() {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    if (fs.existsSync(DB_FILE)) {
-      try {
-        const raw = fs.readFileSync(DB_FILE, 'utf-8');
-        const parsed = JSON.parse(raw) as DatabaseSchema;
-        this.data = {
-          ...createSeedDatabase(),
-          ...parsed,
-          plans: parsed.plans || DEFAULT_PLANS,
-        };
-      } catch {
-        this.data = createSeedDatabase();
-        this.flushSync();
+    if (process.env.VERCEL !== '1') {
+      if (!fs.existsSync(DATA_DIR)) {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
       }
-    } else {
-      this.data = createSeedDatabase();
-      this.flushSync();
+      if (fs.existsSync(DB_FILE)) {
+        try {
+          const raw = fs.readFileSync(DB_FILE, 'utf-8');
+          const parsed = JSON.parse(raw) as DatabaseSchema;
+          this.data = {
+            ...createSeedDatabase(),
+            ...parsed,
+            plans: parsed.plans || DEFAULT_PLANS,
+          };
+          return;
+        } catch {
+          // fall through to seed
+        }
+      }
     }
+    this.data = createSeedDatabase();
+    this.flushLocalOnly();
   }
 
   /** Hydrate persistent state from Supabase Postgres on server startup (if configured) */
@@ -606,6 +607,45 @@ class JsonStore {
     } catch (err) {
       console.error('Supabase init error (falling back to local JSON):', err);
     }
+  }
+
+  /** Reload latest state from Supabase before handling a serverless request */
+  async ensureFreshFromSupabase(): Promise<void> {
+    const cfg = getSupabaseConfig();
+    if (!cfg) return;
+    try {
+      const resp = await fetch(
+        `${cfg.url}/rest/v1/quizverse_state?id=eq.main&select=payload`,
+        {
+          headers: {
+            apikey: cfg.serviceKey,
+            Authorization: `Bearer ${cfg.serviceKey}`,
+          },
+        }
+      );
+      if (!resp.ok) return;
+      const rows = (await resp.json()) as Array<{ payload?: Partial<DatabaseSchema> }>;
+      this.supabaseEnabled = true;
+      if (rows.length > 0 && rows[0]?.payload) {
+        const remote = rows[0].payload;
+        this.data = {
+          ...createSeedDatabase(),
+          ...remote,
+          plans: remote.plans || DEFAULT_PLANS,
+        };
+      }
+    } catch {
+      // keep current in-memory state on transient error
+    }
+  }
+
+  /** Immediately flush current state to Supabase (awaited in serverless environments) */
+  async flushSupabaseNow(): Promise<void> {
+    if (this.supabaseSyncTimer) {
+      clearTimeout(this.supabaseSyncTimer);
+      this.supabaseSyncTimer = null;
+    }
+    await this.pushToSupabaseNow();
   }
 
   private async pushToSupabaseNow(): Promise<void> {
@@ -665,6 +705,7 @@ class JsonStore {
   }
 
   private flushLocalOnly(): void {
+    if (process.env.VERCEL === '1') return;
     try {
       const tmp = `${DB_FILE}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf-8');

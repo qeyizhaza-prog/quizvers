@@ -108,7 +108,16 @@ export const PresentationDisplay: React.FC<PresentationDisplayProps> = ({ pin, o
       .then(setQrData)
       .catch(() => {});
 
+    let unmounted = false;
+    let wsOpen = false;
+
     const ws = new WebSocket(buildWsUrl({ pin, channel: 'display' }));
+    ws.onopen = () => {
+      wsOpen = true;
+    };
+    ws.onclose = () => {
+      wsOpen = false;
+    };
     ws.onmessage = (evt) => {
       try {
         const msg = JSON.parse(evt.data);
@@ -121,7 +130,25 @@ export const PresentationDisplay: React.FC<PresentationDisplayProps> = ({ pin, o
         // ignore
       }
     };
-    return () => ws.close();
+
+    // Automatic live polling fallback when WebSocket is unavailable (e.g., Vercel serverless)
+    const pollId = window.setInterval(() => {
+      if (unmounted || wsOpen) return;
+      apiFetch<{ state: DisplayState }>(`/api/display/${pin}`)
+        .then((res) => {
+          if (unmounted) return;
+          setState((prev) =>
+            !prev || res.state.stateVersion >= prev.stateVersion ? res.state : prev
+          );
+        })
+        .catch(() => {});
+    }, 900);
+
+    return () => {
+      unmounted = true;
+      window.clearInterval(pollId);
+      ws.close();
+    };
   }, [pin]);
 
   useEffect(() => {

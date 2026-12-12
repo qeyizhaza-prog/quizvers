@@ -160,15 +160,24 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
     if (preselectedQuizId) setQuizId(preselectedQuizId);
   }, [preselectedQuizId]);
 
-  // Connect Host WebSocket when activeState.pin is set
+  // Connect Host WebSocket when activeState.pin is set (with automatic HTTP polling fallback for Vercel)
   useEffect(() => {
-    if (!activeState?.pin) return;
+    if (!activeState?.pin || !activeState?.sessionId) return;
+    let unmounted = false;
+    let wsOpen = false;
+    const sessionId = activeState.sessionId;
     const token = getHostAuthToken() || '';
     const ws = new WebSocket(
       buildWsUrl({ pin: activeState.pin, channel: 'host', hostToken: token })
     );
     wsRef.current = ws;
 
+    ws.onopen = () => {
+      wsOpen = true;
+    };
+    ws.onclose = () => {
+      wsOpen = false;
+    };
     ws.onmessage = (evt) => {
       try {
         const msg = JSON.parse(evt.data);
@@ -182,11 +191,25 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
       }
     };
 
+    const pollId = window.setInterval(() => {
+      if (unmounted || wsOpen) return;
+      apiFetch<{ state: LiveHostState }>(`/api/games/${sessionId}/host-state`)
+        .then((res) => {
+          if (unmounted) return;
+          setActiveState((prev) =>
+            !prev || res.state.stateVersion >= prev.stateVersion ? res.state : prev
+          );
+        })
+        .catch(() => {});
+    }, 1000);
+
     return () => {
+      unmounted = true;
+      window.clearInterval(pollId);
       ws.close();
       wsRef.current = null;
     };
-  }, [activeState?.pin]);
+  }, [activeState?.pin, activeState?.sessionId]);
 
   // Fetch QR SVG when activeState.pin changes
   useEffect(() => {

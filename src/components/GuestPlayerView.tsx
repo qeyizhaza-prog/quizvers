@@ -116,14 +116,18 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
 
   useEffect(() => {
     let unmounted = false;
+    let wsOpen = false;
+    let wsFailCount = 0;
 
     const connect = () => {
-      if (unmounted) return;
+      if (unmounted || wsFailCount >= 2) return;
       const ws = new WebSocket(buildWsUrl({ pin, channel: 'player', token: sessionToken }));
       wsRef.current = ws;
 
       ws.onopen = () => {
         if (unmounted) return;
+        wsOpen = true;
+        wsFailCount = 0;
         setWsConnected(true);
         setReconnecting(false);
       };
@@ -144,18 +148,43 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
 
       ws.onclose = () => {
         if (unmounted) return;
-        setWsConnected(false);
-        setReconnecting(true);
-        reconnectTimerRef.current = window.setTimeout(() => {
-          connect();
-        }, 1500);
+        wsOpen = false;
+        wsFailCount += 1;
+        if (wsFailCount < 2) {
+          setWsConnected(false);
+          setReconnecting(true);
+          reconnectTimerRef.current = window.setTimeout(() => {
+            connect();
+          }, 1500);
+        }
       };
     };
 
     connect();
 
+    // Automatic HTTP live polling fallback when WebSocket is unavailable (e.g. Vercel serverless)
+    const pollId = window.setInterval(() => {
+      if (unmounted || wsOpen) return;
+      apiFetch<{ state: PlayerStatePayload }>('/api/games/player-state', {
+        method: 'POST',
+        body: JSON.stringify({ pin, sessionToken }),
+      })
+        .then((res) => {
+          if (unmounted) return;
+          setWsConnected(true);
+          setReconnecting(false);
+          setState((prev) =>
+            res.state.stateVersion >= prev.stateVersion ? res.state : prev
+          );
+        })
+        .catch(() => {
+          if (!unmounted && !wsOpen) setWsConnected(false);
+        });
+    }, 900);
+
     return () => {
       unmounted = true;
+      window.clearInterval(pollId);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       wsRef.current?.close();
     };

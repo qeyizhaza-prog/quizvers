@@ -7,7 +7,6 @@ import http from 'http';
 import os from 'os';
 import path from 'path';
 import QRCode from 'qrcode';
-import { createServer as createViteServer } from 'vite';
 import type {
   AiQuotaSummary,
   AiTokenUsage,
@@ -225,8 +224,7 @@ function escapeCsvCell(value: string | number): string {
   return str;
 }
 
-async function bootstrapServer() {
-  await store.init();
+export function createApiApp() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
@@ -235,10 +233,12 @@ async function bootstrapServer() {
     res.json({ ok: true, status: 'healthy', timestamp: new Date().toISOString() });
   });
 
-  // Serve uploaded question illustration images
+  // Serve uploaded question illustration images (local mode)
   const uploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
-  fs.mkdirSync(uploadsDir, { recursive: true });
-  app.use('/uploads', express.static(uploadsDir));
+  if (process.env.VERCEL !== '1') {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    app.use('/uploads', express.static(uploadsDir));
+  }
 
   // Upload question illustration image (uploads to Supabase Storage if configured, else local /uploads)
   app.post('/api/uploads/image', requireAuth, rateLimit('upload', 40, 60_000), async (req: AuthedRequest, res: Response) => {
@@ -295,13 +295,17 @@ async function bootstrapServer() {
       }
     }
 
+    if (process.env.VERCEL === '1') {
+      res.status(503).json({
+        error: 'Upload foto di Vercel membutuhkan SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY di Environment Variables.',
+      });
+      return;
+    }
+
     const filePath = path.join(uploadsDir, fileName);
     fs.writeFileSync(filePath, buf);
     res.status(201).json({ url: `/uploads/${fileName}`, storage: 'local' });
   });
-
-  const server = http.createServer(app);
-  gameEngine.attach(server);
 
   // ==========================================
   // AUTH & ACCOUNT ROUTES
@@ -1245,6 +1249,21 @@ async function bootstrapServer() {
     }
   });
 
+  // Lightweight read-only player state endpoint for live polling fallback (e.g. on Vercel)
+  app.post('/api/games/player-state', rateLimit('player_state', 240, 60_000), (req: Request, res: Response) => {
+    const { pin, sessionToken } = req.body || {};
+    if (typeof pin !== 'string' || typeof sessionToken !== 'string') {
+      res.status(400).json({ error: 'PIN dan sessionToken dibutuhkan.' });
+      return;
+    }
+    try {
+      const result = gameEngine.getPlayerState(pin, sessionToken);
+      res.json(result);
+    } catch (err) {
+      res.status(401).json({ error: err instanceof Error ? err.message : 'Gagal memuat status pemain.' });
+    }
+  });
+
   app.post('/api/games/answer', rateLimit('answer', 120, 60_000), (req: Request, res: Response) => {
     const { pin, sessionToken, questionId, optionId } = req.body || {};
     if (
@@ -1430,10 +1449,20 @@ async function bootstrapServer() {
     res.json({ user: store.sanitizeUser(target) });
   });
 
+  return app;
+}
+
+async function bootstrapServer() {
+  await store.init();
+  const app = createApiApp();
+  const server = http.createServer(app);
+  gameEngine.attach(server);
+
   // ==========================================
   // VITE / STATIC SERVING ON PORT 3000
   // ==========================================
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1457,4 +1486,6 @@ async function bootstrapServer() {
   });
 }
 
-bootstrapServer();
+if (process.env.VERCEL !== '1') {
+  bootstrapServer();
+}

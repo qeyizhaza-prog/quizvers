@@ -932,24 +932,6 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
             </select>
           </div>
 
-          <div className="p-3.5 rounded-lg bg-amber-50/70 border border-amber-200 space-y-1.5">
-            <label className="flex items-center gap-1.5 text-xs font-semibold text-amber-950">
-              <Bookmark className="w-3.5 h-3.5 text-amber-600" />
-              Booking PIN Khusus (Opsional)
-            </label>
-            <input
-              type="text"
-              maxLength={8}
-              value={bookedPin}
-              onChange={(e) => setBookedPin(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
-              placeholder="Kosongkan = acak, atau isi misal: 888999 / QUIZ01"
-              className="w-full px-3 py-2 bg-white border border-amber-300 focus:border-amber-500 focus:outline-none rounded-lg text-sm font-mono tracking-widest uppercase"
-            />
-            <p className="text-[11px] text-amber-800">
-              PIN yang dibooking bisa dicetak QR-nya lebih dulu, lalu di-<strong>Replay</strong> atau <strong>Reset</strong> berkali-kali.
-            </p>
-          </div>
-
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Mode Permainan</label>

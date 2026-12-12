@@ -1175,13 +1175,20 @@ export class GameEngine {
   }
 }
 
-// Host session signing key (server-only in-memory fallback if env unset)
-const HOST_TOKEN_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// Deterministic host session signing key across serverless instances (e.g. Vercel lambdas)
+function getHostTokenSecret(): string {
+  const seed =
+    process.env.SESSION_SECRET ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    'quizverse_default_host_secret_v1';
+  return crypto.createHash('sha256').update(`quizverse-host-jwt:${seed}`).digest('hex');
+}
 
 export function signHostToken(userId: string): string {
   const exp = Date.now() + 1000 * 60 * 60 * 24;
   const payload = Buffer.from(JSON.stringify({ userId, exp })).toString('base64url');
-  const sig = crypto.createHmac('sha256', HOST_TOKEN_SECRET).update(payload).digest('base64url');
+  const sig = crypto.createHmac('sha256', getHostTokenSecret()).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
@@ -1189,7 +1196,10 @@ export function verifyHostToken(token: string): { userId: string } | null {
   try {
     const [payload, sig] = token.split('.');
     if (!payload || !sig) return null;
-    const expected = crypto.createHmac('sha256', HOST_TOKEN_SECRET).update(payload).digest('base64url');
+    const expected = crypto
+      .createHmac('sha256', getHostTokenSecret())
+      .update(payload)
+      .digest('base64url');
     const sigBuf = Buffer.from(sig);
     const expBuf = Buffer.from(expected);
     if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {

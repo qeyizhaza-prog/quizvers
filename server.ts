@@ -226,6 +226,7 @@ function escapeCsvCell(value: string | number): string {
 }
 
 async function bootstrapServer() {
+  await store.init();
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
@@ -239,8 +240,8 @@ async function bootstrapServer() {
   fs.mkdirSync(uploadsDir, { recursive: true });
   app.use('/uploads', express.static(uploadsDir));
 
-  // Upload question illustration image (base64 data URL -> saved under /uploads)
-  app.post('/api/uploads/image', requireAuth, rateLimit('upload', 40, 60_000), (req: AuthedRequest, res: Response) => {
+  // Upload question illustration image (uploads to Supabase Storage if configured, else local /uploads)
+  app.post('/api/uploads/image', requireAuth, rateLimit('upload', 40, 60_000), async (req: AuthedRequest, res: Response) => {
     const { dataUrl } = req.body || {};
     if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
       res.status(400).json({ error: 'Format gambar tidak valid. Gunakan PNG, JPG, WEBP, atau GIF.' });
@@ -251,16 +252,52 @@ async function bootstrapServer() {
       res.status(400).json({ error: 'Tipe file gambar tidak didukung.' });
       return;
     }
-    const ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
+    const rawExt = match[1].toLowerCase();
+    const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
+    const contentType = `image/${rawExt === 'jpg' ? 'jpeg' : rawExt}`;
     const buf = Buffer.from(match[2], 'base64');
     if (buf.length > 6 * 1024 * 1024) {
       res.status(400).json({ error: 'Ukuran gambar maksimal 6 MB.' });
       return;
     }
     const fileName = `qimg_${Date.now()}_${crypto.randomBytes(5).toString('hex')}.${ext}`;
+
+    dotenv.config({ override: true });
+    const sbUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+    const sbKey = (
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_SECRET_KEY ||
+      ''
+    ).trim();
+
+    if (sbUrl && sbKey && !sbKey.startsWith('PASTE_') && !sbKey.startsWith('MY_')) {
+      try {
+        const upResp = await fetch(`${sbUrl}/storage/v1/object/quizverse-media/${fileName}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': contentType,
+            apikey: sbKey,
+            Authorization: `Bearer ${sbKey}`,
+            'x-upsert': 'true',
+          },
+          body: buf,
+        });
+        if (upResp.ok) {
+          res.status(201).json({
+            url: `${sbUrl}/storage/v1/object/public/quizverse-media/${fileName}`,
+            storage: 'supabase',
+          });
+          return;
+        }
+        console.error('Supabase Storage upload failed, falling back to local:', await upResp.text());
+      } catch (err) {
+        console.error('Supabase Storage network error, falling back to local:', err);
+      }
+    }
+
     const filePath = path.join(uploadsDir, fileName);
     fs.writeFileSync(filePath, buf);
-    res.status(201).json({ url: `/uploads/${fileName}` });
+    res.status(201).json({ url: `/uploads/${fileName}`, storage: 'local' });
   });
 
   const server = http.createServer(app);

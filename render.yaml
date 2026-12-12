@@ -13,3 +13,7 @@ services:
         sync: false
       - key: GOOGLE_CLIENT_ID
         sync: false
+      - key: SUPABASE_URL
+        value: https://qbojbmgheefgwephixbx.supabase.co
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false

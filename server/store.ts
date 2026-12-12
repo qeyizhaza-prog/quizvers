@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import type {
@@ -518,9 +519,25 @@ function createSeedDatabase(): DatabaseSchema {
   };
 }
 
+function getSupabaseConfig(): { url: string; serviceKey: string } | null {
+  dotenv.config({ override: true });
+  const url = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const serviceKey = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    ''
+  ).trim();
+  if (!url || !serviceKey || serviceKey.startsWith('PASTE_') || serviceKey.startsWith('MY_')) {
+    return null;
+  }
+  return { url, serviceKey };
+}
+
 class JsonStore {
   private data: DatabaseSchema;
   private saveTimer: NodeJS.Timeout | null = null;
+  private supabaseSyncTimer: NodeJS.Timeout | null = null;
+  private supabaseEnabled = false;
 
   constructor() {
     if (!fs.existsSync(DATA_DIR)) {
@@ -545,6 +562,78 @@ class JsonStore {
     }
   }
 
+  /** Hydrate persistent state from Supabase Postgres on server startup (if configured) */
+  async init(): Promise<void> {
+    const cfg = getSupabaseConfig();
+    if (!cfg) {
+      console.log('Storage mode: Local JSON (set SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY for Supabase Postgres)');
+      return;
+    }
+
+    try {
+      const resp = await fetch(
+        `${cfg.url}/rest/v1/quizverse_state?id=eq.main&select=payload`,
+        {
+          headers: {
+            apikey: cfg.serviceKey,
+            Authorization: `Bearer ${cfg.serviceKey}`,
+          },
+        }
+      );
+
+      if (!resp.ok) {
+        console.error(`Supabase init load failed (${resp.status}):`, await resp.text());
+        return;
+      }
+
+      const rows = (await resp.json()) as Array<{ payload?: Partial<DatabaseSchema> }>;
+      this.supabaseEnabled = true;
+
+      if (rows.length > 0 && rows[0]?.payload) {
+        const remote = rows[0].payload;
+        this.data = {
+          ...createSeedDatabase(),
+          ...remote,
+          plans: remote.plans || DEFAULT_PLANS,
+        };
+        this.flushLocalOnly();
+        console.log(`Storage mode: Supabase Postgres connected (${cfg.url}) — state loaded`);
+      } else {
+        // First run: seed Supabase with current local/seed state
+        await this.pushToSupabaseNow();
+        console.log(`Storage mode: Supabase Postgres connected (${cfg.url}) — initial state seeded`);
+      }
+    } catch (err) {
+      console.error('Supabase init error (falling back to local JSON):', err);
+    }
+  }
+
+  private async pushToSupabaseNow(): Promise<void> {
+    const cfg = getSupabaseConfig();
+    if (!cfg) return;
+    try {
+      const resp = await fetch(`${cfg.url}/rest/v1/quizverse_state?on_conflict=id`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: cfg.serviceKey,
+          Authorization: `Bearer ${cfg.serviceKey}`,
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify({
+          id: 'main',
+          payload: this.data,
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      if (!resp.ok) {
+        console.error(`Supabase sync failed (${resp.status}):`, await resp.text());
+      }
+    } catch (err) {
+      console.error('Supabase sync network error:', err);
+    }
+  }
+
   get db(): DatabaseSchema {
     return this.data;
   }
@@ -554,11 +643,28 @@ class JsonStore {
       clearTimeout(this.saveTimer);
     }
     this.saveTimer = setTimeout(() => {
-      this.flushSync();
+      this.flushLocalOnly();
     }, 100);
+
+    if (this.supabaseEnabled || getSupabaseConfig()) {
+      this.supabaseEnabled = true;
+      if (this.supabaseSyncTimer) {
+        clearTimeout(this.supabaseSyncTimer);
+      }
+      this.supabaseSyncTimer = setTimeout(() => {
+        void this.pushToSupabaseNow();
+      }, 450);
+    }
   }
 
   flushSync(): void {
+    this.flushLocalOnly();
+    if (this.supabaseEnabled) {
+      void this.pushToSupabaseNow();
+    }
+  }
+
+  private flushLocalOnly(): void {
     try {
       const tmp = `${DB_FILE}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf-8');

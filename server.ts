@@ -504,9 +504,8 @@ export function createApiApp() {
   // ==========================================
   app.get('/api/dashboard/summary', requireAuth, (req: AuthedRequest, res: Response) => {
     const user = req.user!;
-    const myQuizzes = store.db.quizzes.filter(
-      (q) => user.role === 'super_admin' || q.hostId === user.id
-    );
+    // All quizzes are shared/public across all authenticated hosts
+    const myQuizzes = store.db.quizzes;
     const mySessions = store.db.gameSessions.filter(
       (s) => user.role === 'super_admin' || s.hostId === user.id
     );
@@ -542,12 +541,9 @@ export function createApiApp() {
   // ==========================================
   // QUIZ CRUD & BUILDER
   // ==========================================
-  app.get('/api/quizzes', requireAuth, (req: AuthedRequest, res: Response) => {
-    const user = req.user!;
-    const quizzes = store.db.quizzes.filter(
-      (q) => user.role === 'super_admin' || q.hostId === user.id
-    );
-    res.json({ quizzes });
+  app.get('/api/quizzes', requireAuth, (_req: AuthedRequest, res: Response) => {
+    // Public/shared quiz library for all authenticated hosts
+    res.json({ quizzes: store.db.quizzes });
   });
 
   app.post('/api/quizzes', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -585,14 +581,9 @@ export function createApiApp() {
   });
 
   app.put('/api/quizzes/:id', requireAuth, (req: AuthedRequest, res: Response) => {
-    const user = req.user!;
     const quiz = store.db.quizzes.find((q) => q.id === req.params.id);
     if (!quiz) {
       res.status(404).json({ error: 'Quiz tidak ditemukan.' });
-      return;
-    }
-    if (quiz.hostId !== user.id && user.role !== 'super_admin') {
-      res.status(403).json({ error: 'Akses ditolak.' });
       return;
     }
 
@@ -632,10 +623,6 @@ export function createApiApp() {
       res.status(404).json({ error: 'Quiz tidak ditemukan.' });
       return;
     }
-    if (source.hostId !== user.id && user.role !== 'super_admin') {
-      res.status(403).json({ error: 'Akses ditolak.' });
-      return;
-    }
     const now = new Date().toISOString();
     const copy: Quiz = {
       ...JSON.parse(JSON.stringify(source)),
@@ -652,14 +639,9 @@ export function createApiApp() {
   });
 
   app.delete('/api/quizzes/:id', requireAuth, (req: AuthedRequest, res: Response) => {
-    const user = req.user!;
     const idx = store.db.quizzes.findIndex((q) => q.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Quiz tidak ditemukan.' });
-      return;
-    }
-    if (store.db.quizzes[idx].hostId !== user.id && user.role !== 'super_admin') {
-      res.status(403).json({ error: 'Akses ditolak.' });
       return;
     }
     store.db.quizzes.splice(idx, 1);
@@ -670,12 +652,8 @@ export function createApiApp() {
   // ==========================================
   // QUESTION BANK & DOCUMENTS
   // ==========================================
-  app.get('/api/question-bank', requireAuth, (req: AuthedRequest, res: Response) => {
-    const user = req.user!;
-    const items = store.db.questionBank.filter(
-      (item) => user.role === 'super_admin' || item.hostId === user.id
-    );
-    res.json({ items });
+  app.get('/api/question-bank', requireAuth, (_req: AuthedRequest, res: Response) => {
+    res.json({ items: store.db.questionBank });
   });
 
   app.post('/api/question-bank', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -954,9 +932,7 @@ export function createApiApp() {
       return;
     }
 
-    const sourceItems = store.db.questionBank.filter(
-      (i) => itemIds.includes(i.id) && (user.role === 'super_admin' || i.hostId === user.id)
-    );
+    const sourceItems = store.db.questionBank.filter((i) => itemIds.includes(i.id));
     if (sourceItems.length === 0) {
       res.status(404).json({ error: 'Soal bank tidak ditemukan.' });
       return;
@@ -1034,10 +1010,6 @@ export function createApiApp() {
     const quiz = store.db.quizzes.find((q) => q.id === body.quizId);
     if (!quiz) {
       res.status(404).json({ error: 'Quiz tidak ditemukan.' });
-      return;
-    }
-    if (quiz.hostId !== user.id && user.role !== 'super_admin') {
-      res.status(403).json({ error: 'Akses ditolak.' });
       return;
     }
     if (quiz.questions.length === 0) {

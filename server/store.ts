@@ -678,6 +678,10 @@ class JsonStore {
     return this.data;
   }
 
+  isSupabaseConnected(): boolean {
+    return this.supabaseEnabled;
+  }
+
   save(): void {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);

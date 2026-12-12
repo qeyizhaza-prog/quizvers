@@ -4,7 +4,25 @@ import { store } from '../server/store.ts';
 
 const app = createApiApp();
 
+function restoreOriginalApiUrl(req: IncomingMessage): void {
+  const rawUrl = req.url || '/api/health';
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const rewrittenPath = parsed.searchParams.get('__path');
+    if (rewrittenPath !== null) {
+      parsed.searchParams.delete('__path');
+      const qs = parsed.searchParams.toString();
+      const cleanPath = rewrittenPath.replace(/^\/+/, '');
+      req.url = `/api/${cleanPath}${qs ? `?${qs}` : ''}`;
+    }
+  } catch {
+    // keep rawUrl
+  }
+}
+
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
+  restoreOriginalApiUrl(req);
+
   // Always load latest state from Supabase Postgres before handling serverless request
   await store.ensureFreshFromSupabase();
 

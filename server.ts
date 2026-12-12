@@ -230,7 +230,16 @@ export function createApiApp() {
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, status: 'healthy', timestamp: new Date().toISOString() });
+    res.json({
+      ok: true,
+      status: 'healthy',
+      storage: store.isSupabaseConnected() ? 'supabase' : 'local',
+      hasSupabaseUrl: Boolean(process.env.SUPABASE_URL),
+      hasSupabaseKey: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY),
+      quizzesCount: store.db.quizzes.length,
+      usersCount: store.db.users.length,
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // Serve uploaded question illustration images (local mode)

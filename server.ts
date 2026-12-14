@@ -271,7 +271,7 @@ export function createApiApp() {
     }
     const fileName = `qimg_${Date.now()}_${crypto.randomBytes(5).toString('hex')}.${ext}`;
 
-    dotenv.config({ override: true });
+    dotenv.config({ override: true, quiet: true });
     const sbUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
     const sbKey = (
       process.env.SUPABASE_SERVICE_ROLE_KEY ||
@@ -396,16 +396,25 @@ export function createApiApp() {
   });
 
   app.get('/api/auth/config', (_req: Request, res: Response) => {
-    dotenv.config({ override: true });
+    dotenv.config({ override: true, quiet: true });
     const rawId = (process.env.GOOGLE_CLIENT_ID || '').trim();
     const googleClientId =
       rawId && rawId !== 'PASTE_GOOGLE_CLIENT_ID_DISINI' ? rawId : '';
-    res.json({ googleClientId });
+    const supabaseUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+    // Only expose the public publishable key (never service_role!)
+    const supabasePublishableKey = supabaseUrl
+      ? (
+          process.env.SUPABASE_PUBLISHABLE_KEY ||
+          process.env.SUPABASE_ANON_KEY ||
+          'sb_publishable_pifJkEkBRHGVsc1M9l7a2w_M5bcai5L'
+        ).trim()
+      : '';
+    res.json({ googleClientId, supabaseUrl, supabasePublishableKey });
   });
 
   // 1-Step Google / Gmail Sign-In (verifies Google Identity Services ID token)
   app.post('/api/auth/google', rateLimit('auth', 30, 60_000), async (req: Request, res: Response) => {
-    dotenv.config({ override: true });
+    dotenv.config({ override: true, quiet: true });
     const googleClientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
     const credential = typeof req.body?.credential === 'string' ? req.body.credential.trim() : '';
 

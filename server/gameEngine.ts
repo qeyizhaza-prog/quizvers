@@ -38,6 +38,7 @@ export class GameEngine {
   private wss: WebSocketServer | null = null;
   private clients = new Set<ClientSocketMeta>();
   private sessionTimers = new Map<string, NodeJS.Timeout>();
+  private pendingBroadcasts: Promise<void>[] = [];
 
   attach(server: HttpServer): void {
     this.wss = new WebSocketServer({ server, path: '/ws' });
@@ -442,6 +443,59 @@ export class GameEngine {
         this.sendSnapshotToClient(meta, session);
       }
     }
+    this.enqueueSupabaseBroadcast(session);
+  }
+
+  /** Push a lightweight state_changed signal via Supabase Realtime Broadcast HTTP API (0 secrets exposed) */
+  private enqueueSupabaseBroadcast(session: GameSession): void {
+    const sbUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+    const sbKey = (
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_SECRET_KEY ||
+      ''
+    ).trim();
+    if (!sbUrl || !sbKey || sbKey.startsWith('PASTE_') || sbKey.startsWith('MY_')) {
+      return;
+    }
+
+    const topic = `quizverse:pin:${session.pin.toUpperCase()}`;
+    const p = fetch(`${sbUrl}/realtime/v1/api/broadcast`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: sbKey,
+        Authorization: `Bearer ${sbKey}`,
+      },
+      body: JSON.stringify({
+        messages: [
+          {
+            topic,
+            event: 'state_changed',
+            payload: {
+              pin: session.pin,
+              stateVersion: session.stateVersion,
+              status: session.status,
+              participantCount: session.participants.length,
+              ts: Date.now(),
+            },
+          },
+        ],
+      }),
+    })
+      .then(() => undefined)
+      .catch(() => undefined);
+
+    this.pendingBroadcasts.push(p);
+    if (this.pendingBroadcasts.length > 20) {
+      this.pendingBroadcasts = this.pendingBroadcasts.slice(-10);
+    }
+  }
+
+  /** Await any in-flight Supabase Realtime broadcasts before finishing a serverless request */
+  async flushRealtimeBroadcasts(): Promise<void> {
+    if (this.pendingBroadcasts.length === 0) return;
+    const batch = this.pendingBroadcasts.splice(0);
+    await Promise.allSettled(batch);
   }
 
   createGame(params: {

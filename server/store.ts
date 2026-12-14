@@ -520,7 +520,7 @@ function createSeedDatabase(): DatabaseSchema {
 }
 
 function getSupabaseConfig(): { url: string; serviceKey: string } | null {
-  dotenv.config({ override: true });
+  dotenv.config({ override: true, quiet: true });
   const url = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
   const serviceKey = (
     process.env.SUPABASE_SERVICE_ROLE_KEY ||

@@ -16,6 +16,7 @@ import { CuteAvatar, getDeterministicAvatarId } from './CuteAvatars';
 import { AudioToggleButton, FestiveCountdown, FinalistPodium } from './GameEffects';
 import { QuestionWithMedia } from './QuestionMedia';
 import { soundEngine } from '../lib/soundEngine';
+import { subscribePinRealtime } from '../lib/realtimeSync';
 
 interface PlayerStatePayload {
   sessionId: string;
@@ -117,7 +118,27 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
   useEffect(() => {
     let unmounted = false;
     let wsOpen = false;
+    let realtimeConnected = false;
     let wsFailCount = 0;
+
+    const fetchPlayerSnapshot = () => {
+      if (unmounted) return;
+      apiFetch<{ state: PlayerStatePayload }>('/api/games/player-state', {
+        method: 'POST',
+        body: JSON.stringify({ pin, sessionToken }),
+      })
+        .then((res) => {
+          if (unmounted) return;
+          setWsConnected(true);
+          setReconnecting(false);
+          setState((prev) =>
+            res.state.stateVersion >= prev.stateVersion ? res.state : prev
+          );
+        })
+        .catch(() => {
+          if (!unmounted && !wsOpen && !realtimeConnected) setWsConnected(false);
+        });
+    };
 
     const connect = () => {
       if (unmounted || wsFailCount >= 2) return;
@@ -150,7 +171,7 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
         if (unmounted) return;
         wsOpen = false;
         wsFailCount += 1;
-        if (wsFailCount < 2) {
+        if (wsFailCount < 2 && !realtimeConnected) {
           setWsConnected(false);
           setReconnecting(true);
           reconnectTimerRef.current = window.setTimeout(() => {
@@ -162,33 +183,60 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
 
     connect();
 
-    // Automatic HTTP live polling fallback when WebSocket is unavailable (e.g. Vercel serverless)
+    // Instant Supabase Realtime Broadcast subscription (eliminates 1s polling on Vercel!)
+    const unsubscribeRealtime = subscribePinRealtime(pin, {
+      onStateChanged: () => {
+        if (!wsOpen) fetchPlayerSnapshot();
+      },
+      onStatusChange: (connected) => {
+        realtimeConnected = connected;
+        if (connected && !unmounted) {
+          setWsConnected(true);
+          setReconnecting(false);
+        }
+      },
+    });
+
+    // Gentle safety heartbeat ONLY if both WS & Realtime are down and tab is visible
     const pollId = window.setInterval(() => {
-      if (unmounted || wsOpen) return;
+      if (unmounted || wsOpen || realtimeConnected || document.hidden) return;
+      fetchPlayerSnapshot();
+    }, 12000);
+
+    return () => {
+      unmounted = true;
+      window.clearInterval(pollId);
+      unsubscribeRealtime();
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      wsRef.current?.close();
+    };
+  }, [pin, sessionToken]);
+
+  // Single boundary refresh when countdown/question timer ends on serverless
+  useEffect(() => {
+    const deadline =
+      state.status === 'countdown'
+        ? state.countdownEndsAt
+        : state.status === 'question'
+          ? state.questionDeadlineAt
+          : undefined;
+    if (!deadline) return;
+    const syncedNow = Date.now() + clockOffsetRef.current;
+    const delayMs = Math.max(150, deadline - syncedNow + 250);
+    const id = window.setTimeout(() => {
       apiFetch<{ state: PlayerStatePayload }>('/api/games/player-state', {
         method: 'POST',
         body: JSON.stringify({ pin, sessionToken }),
       })
         .then((res) => {
-          if (unmounted) return;
-          setWsConnected(true);
-          setReconnecting(false);
           setState((prev) =>
             res.state.stateVersion >= prev.stateVersion ? res.state : prev
           );
         })
-        .catch(() => {
-          if (!unmounted && !wsOpen) setWsConnected(false);
-        });
-    }, 900);
-
-    return () => {
-      unmounted = true;
-      window.clearInterval(pollId);
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      wsRef.current?.close();
-    };
-  }, [pin, sessionToken]);
+        .catch(() => {});
+    }, delayMs);
+    return () => window.clearTimeout(id);
+  }, [pin, sessionToken, state.status, state.countdownEndsAt, state.questionDeadlineAt]);
 
   // Countdown tick based on server deadline (no extra time on reconnect)
   useEffect(() => {

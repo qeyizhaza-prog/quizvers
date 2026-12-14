@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { createApiApp } from '../server.ts';
+import { gameEngine } from '../server/gameEngine.ts';
 import { store } from '../server/store.ts';
 
 const app = createApiApp();
@@ -37,14 +38,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (ended) return res;
       ended = true;
       if (isMutating) {
-        // Persist changes to Supabase Postgres BEFORE finalizing the serverless response
-        store
-          .flushSupabaseNow()
-          .catch(() => {})
-          .finally(() => {
-            originalEnd(...args);
-            resolve();
-          });
+        // Persist changes to Supabase Postgres AND send Realtime broadcast BEFORE finalizing response
+        Promise.allSettled([store.flushSupabaseNow(), gameEngine.flushRealtimeBroadcasts()]).finally(() => {
+          originalEnd(...args);
+          resolve();
+        });
         return res;
       }
       originalEnd(...args);

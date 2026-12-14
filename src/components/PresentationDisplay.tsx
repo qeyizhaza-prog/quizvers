@@ -18,6 +18,7 @@ import { CuteAvatar, getDeterministicAvatarId } from './CuteAvatars';
 import { AudioToggleButton, FestiveCountdown, FinalistPodium } from './GameEffects';
 import { QuestionWithMedia } from './QuestionMedia';
 import { soundEngine } from '../lib/soundEngine';
+import { subscribePinRealtime } from '../lib/realtimeSync';
 
 interface DisplayState {
   pin: string;
@@ -110,6 +111,19 @@ export const PresentationDisplay: React.FC<PresentationDisplayProps> = ({ pin, o
 
     let unmounted = false;
     let wsOpen = false;
+    let realtimeConnected = false;
+
+    const fetchDisplaySnapshot = () => {
+      if (unmounted) return;
+      apiFetch<{ state: DisplayState }>(`/api/display/${pin}`)
+        .then((res) => {
+          if (unmounted) return;
+          setState((prev) =>
+            !prev || res.state.stateVersion >= prev.stateVersion ? res.state : prev
+          );
+        })
+        .catch(() => {});
+    };
 
     const ws = new WebSocket(buildWsUrl({ pin, channel: 'display' }));
     ws.onopen = () => {
@@ -131,22 +145,26 @@ export const PresentationDisplay: React.FC<PresentationDisplayProps> = ({ pin, o
       }
     };
 
-    // Automatic live polling fallback when WebSocket is unavailable (e.g., Vercel serverless)
+    // Instant Supabase Realtime Broadcast subscription (zero 1s polling on Vercel!)
+    const unsubscribeRealtime = subscribePinRealtime(pin, {
+      onStateChanged: () => {
+        if (!wsOpen) fetchDisplaySnapshot();
+      },
+      onStatusChange: (connected) => {
+        realtimeConnected = connected;
+      },
+    });
+
+    // Gentle safety heartbeat ONLY if both WS and Supabase Realtime are disconnected & tab is visible
     const pollId = window.setInterval(() => {
-      if (unmounted || wsOpen) return;
-      apiFetch<{ state: DisplayState }>(`/api/display/${pin}`)
-        .then((res) => {
-          if (unmounted) return;
-          setState((prev) =>
-            !prev || res.state.stateVersion >= prev.stateVersion ? res.state : prev
-          );
-        })
-        .catch(() => {});
-    }, 900);
+      if (unmounted || wsOpen || realtimeConnected || document.hidden) return;
+      fetchDisplaySnapshot();
+    }, 12000);
 
     return () => {
       unmounted = true;
       window.clearInterval(pollId);
+      unsubscribeRealtime();
       ws.close();
     };
   }, [pin]);
@@ -169,6 +187,30 @@ export const PresentationDisplay: React.FC<PresentationDisplayProps> = ({ pin, o
     const id = setInterval(tick, 200);
     return () => clearInterval(id);
   }, [state?.status, state?.questionDeadlineAt, state?.pausedRemainingMs]);
+
+  // Trigger a single state refresh right when countdown or question timer expires (for serverless mode)
+  useEffect(() => {
+    if (!state) return;
+    const deadline =
+      state.status === 'countdown'
+        ? state.countdownEndsAt
+        : state.status === 'question'
+          ? state.questionDeadlineAt
+          : undefined;
+    if (!deadline) return;
+    const syncedNow = Date.now() + clockOffsetRef.current;
+    const delayMs = Math.max(150, deadline - syncedNow + 250);
+    const id = window.setTimeout(() => {
+      apiFetch<{ state: DisplayState }>(`/api/display/${pin}`)
+        .then((res) => {
+          setState((prev) =>
+            !prev || res.state.stateVersion >= prev.stateVersion ? res.state : prev
+          );
+        })
+        .catch(() => {});
+    }, delayMs);
+    return () => window.clearTimeout(id);
+  }, [pin, state?.status, state?.countdownEndsAt, state?.questionDeadlineAt]);
 
   // Full Audio Lifecycle (BGM + SFX) for Presentation Display
   useEffect(() => {

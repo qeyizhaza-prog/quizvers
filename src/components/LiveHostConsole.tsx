@@ -31,6 +31,7 @@ import { CuteAvatar, getDeterministicAvatarId } from './CuteAvatars';
 import { AudioToggleButton, FestiveCountdown, FinalistPodium } from './GameEffects';
 import { QuestionWithMedia } from './QuestionMedia';
 import { soundEngine } from '../lib/soundEngine';
+import { subscribePinRealtime } from '../lib/realtimeSync';
 
 interface LiveHostState {
   sessionId: string;
@@ -160,15 +161,30 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
     if (preselectedQuizId) setQuizId(preselectedQuizId);
   }, [preselectedQuizId]);
 
-  // Connect Host WebSocket when activeState.pin is set (with automatic HTTP polling fallback for Vercel)
+  // Connect Host WebSocket + Supabase Realtime Broadcast (zero 1s polling on Vercel!)
   useEffect(() => {
     if (!activeState?.pin || !activeState?.sessionId) return;
     let unmounted = false;
     let wsOpen = false;
+    let realtimeConnected = false;
     const sessionId = activeState.sessionId;
+    const currentPin = activeState.pin;
     const token = getHostAuthToken() || '';
+
+    const fetchHostSnapshot = () => {
+      if (unmounted) return;
+      apiFetch<{ state: LiveHostState }>(`/api/games/${sessionId}/host-state`)
+        .then((res) => {
+          if (unmounted) return;
+          setActiveState((prev) =>
+            !prev || res.state.stateVersion >= prev.stateVersion ? res.state : prev
+          );
+        })
+        .catch(() => {});
+    };
+
     const ws = new WebSocket(
-      buildWsUrl({ pin: activeState.pin, channel: 'host', hostToken: token })
+      buildWsUrl({ pin: currentPin, channel: 'host', hostToken: token })
     );
     wsRef.current = ws;
 
@@ -191,25 +207,53 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
       }
     };
 
+    const unsubscribeRealtime = subscribePinRealtime(currentPin, {
+      onStateChanged: () => {
+        if (!wsOpen) fetchHostSnapshot();
+      },
+      onStatusChange: (connected) => {
+        realtimeConnected = connected;
+      },
+    });
+
     const pollId = window.setInterval(() => {
-      if (unmounted || wsOpen) return;
-      apiFetch<{ state: LiveHostState }>(`/api/games/${sessionId}/host-state`)
+      if (unmounted || wsOpen || realtimeConnected || document.hidden) return;
+      fetchHostSnapshot();
+    }, 12000);
+
+    return () => {
+      unmounted = true;
+      window.clearInterval(pollId);
+      unsubscribeRealtime();
+      ws.close();
+      wsRef.current = null;
+    };
+  }, [activeState?.pin, activeState?.sessionId]);
+
+  // Single boundary refresh when countdown/question timer ends on serverless
+  useEffect(() => {
+    if (!activeState?.sessionId) return;
+    const deadline =
+      activeState.status === 'countdown'
+        ? activeState.countdownEndsAt
+        : activeState.status === 'question'
+          ? activeState.questionDeadlineAt
+          : undefined;
+    if (!deadline) return;
+    const offset = typeof activeState.serverNow === 'number' ? activeState.serverNow - Date.now() : 0;
+    const delayMs = Math.max(150, deadline - (Date.now() + offset) + 250);
+    const sid = activeState.sessionId;
+    const id = window.setTimeout(() => {
+      apiFetch<{ state: LiveHostState }>(`/api/games/${sid}/host-state`)
         .then((res) => {
-          if (unmounted) return;
           setActiveState((prev) =>
             !prev || res.state.stateVersion >= prev.stateVersion ? res.state : prev
           );
         })
         .catch(() => {});
-    }, 1000);
-
-    return () => {
-      unmounted = true;
-      window.clearInterval(pollId);
-      ws.close();
-      wsRef.current = null;
-    };
-  }, [activeState?.pin, activeState?.sessionId]);
+    }, delayMs);
+    return () => window.clearTimeout(id);
+  }, [activeState?.sessionId, activeState?.status, activeState?.countdownEndsAt, activeState?.questionDeadlineAt]);
 
   // Fetch QR SVG when activeState.pin changes
   useEffect(() => {

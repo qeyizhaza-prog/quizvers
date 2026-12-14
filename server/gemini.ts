@@ -99,7 +99,7 @@ const GROQ_JSON_SCHEMA_HINT = `Return strictly a JSON object with this exact sha
 }`;
 
 function getGroqApiKey(): string | null {
-  dotenv.config({ override: true });
+  dotenv.config({ override: true, quiet: true });
   const key = process.env.GROQ_API_KEY?.trim();
   if (!key || key === 'PASTE_GROQ_API_KEY_DISINI' || key === 'MY_GROQ_API_KEY') {
     return null;
@@ -161,7 +161,7 @@ async function callGroqJson(
 }
 
 function getGeminiClient(): GoogleGenAI {
-  dotenv.config({ override: true });
+  dotenv.config({ override: true, quiet: true });
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY' || apiKey === 'PASTE_API_KEY_ANDA_DISINI') {
     throw new Error(

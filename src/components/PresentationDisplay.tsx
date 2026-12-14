@@ -303,25 +303,31 @@ export const PresentationDisplay: React.FC<PresentationDisplayProps> = ({ pin, o
     correctOptionIndex >= 0 && state.question ? state.question.options[correctOptionIndex] : null;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-white flex flex-col">
-      {/* Minimal Stage Top Bar */}
-      <header className="border-b border-slate-800 px-8 py-4 flex items-center justify-between gap-6">
-        <div className="flex items-center gap-4 min-w-0">
+    <div className="qv-gamer-bg min-h-screen text-white flex flex-col relative overflow-x-hidden">
+      {/* Broadcast Stage Top HUD Bar */}
+      <header className="relative z-20 bg-[#07091a]/85 backdrop-blur-md border-b border-cyan-500/25 px-6 sm:px-8 py-3.5 flex items-center justify-between gap-6">
+        <div className="flex items-center gap-3.5 min-w-0">
           <button
             type="button"
             onClick={handleSafeClose}
-            className="p-2 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+            className="p-2 text-slate-400 hover:text-cyan-300 rounded-lg cursor-pointer"
             title="Kembali / Tutup Layar Presentasi (game tetap berjalan)"
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
-          <span className="font-display text-lg font-bold tracking-tight">QUIZVERSE</span>
+          <span className="font-display text-lg font-extrabold tracking-tight bg-gradient-to-r from-cyan-300 via-white to-fuchsia-300 bg-clip-text text-transparent qv-neon-text">
+            QUIZVERSE
+          </span>
+          <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-fuchsia-500/15 border border-fuchsia-400/40 text-[10px] font-mono font-bold uppercase tracking-widest text-fuchsia-300">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            LIVE STAGE
+          </span>
           <span className="text-slate-600" aria-hidden="true">|</span>
-          <span className="text-sm text-slate-300 truncate">{state.quizTitle}</span>
+          <span className="text-sm text-slate-200 font-medium truncate">{state.quizTitle}</span>
         </div>
 
         <div className="flex items-center gap-3 sm:gap-4 shrink-0">
-          <div className="font-mono text-base font-bold text-blue-400 tracking-wider tabular-nums">
+          <div className="px-3 py-1 rounded-lg bg-cyan-500/10 border border-cyan-400/35 font-mono text-sm sm:text-base font-extrabold text-cyan-300 tracking-wider tabular-nums">
             PIN {state.pin}
           </div>
           <div className="flex items-center gap-1.5 text-xs text-slate-300 font-mono tabular-nums">
@@ -522,7 +528,7 @@ export const PresentationDisplay: React.FC<PresentationDisplayProps> = ({ pin, o
                       initial={{ scale: 0.6, opacity: 0, y: 12 }}
                       animate={{ scale: 1, opacity: 1, y: 0 }}
                       transition={{ type: 'spring', stiffness: 320, damping: 20 }}
-                      className="px-3.5 py-2.5 bg-slate-900 border border-slate-800 rounded-xl flex items-center gap-3"
+                      className="qv-hud-card px-3.5 py-2.5 rounded-xl flex items-center gap-3 hover:border-fuchsia-400/50 transition-colors"
                     >
                       <CuteAvatar
                         avatarId={p.avatarId || getDeterministicAvatarId(p.nickname)}
@@ -588,12 +594,12 @@ export const PresentationDisplay: React.FC<PresentationDisplayProps> = ({ pin, o
                   return (
                     <div
                       key={opt.id}
-                      className={`p-6 rounded-xl border transition-opacity ${
+                      className={`p-6 rounded-2xl border transition-all ${
                         isCorrect
-                          ? 'bg-emerald-950/70 border-emerald-500'
+                          ? 'bg-emerald-950/80 border-emerald-400 shadow-[0_0_32px_rgba(52,211,153,0.35)] scale-[1.01]'
                           : isDimmed
-                            ? 'bg-slate-900/40 border-slate-800 opacity-50'
-                            : 'bg-slate-900 border-slate-800'
+                            ? 'bg-slate-950/50 border-slate-800/70 opacity-45'
+                            : 'qv-hud-card hover:border-cyan-400/45'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-4">
@@ -674,7 +680,7 @@ export const PresentationDisplay: React.FC<PresentationDisplayProps> = ({ pin, o
             </div>
 
             {state.showLeaderboardOnDisplay && (
-              <div className="bg-slate-900 border border-slate-800 rounded-2xl divide-y divide-slate-800">
+              <div className="qv-hud-card-glow rounded-2xl divide-y divide-cyan-500/15 overflow-hidden">
                 {state.leaderboard.map((entry, idx) => (
                   <motion.div
                     key={entry.participantId}

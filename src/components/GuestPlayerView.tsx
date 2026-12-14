@@ -375,31 +375,33 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
   const progressPct = totalMs > 0 ? Math.max(0, Math.min(100, (remainingMs / totalMs) * 100)) : 0;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-white flex flex-col">
-      {/* Compact Player Status Header */}
-      <header className="border-b border-slate-800 px-5 py-3.5 flex items-center justify-between gap-4">
+    <div className="qv-gamer-bg min-h-screen text-white flex flex-col">
+      {/* Cyber-Arcade Player Status Header */}
+      <header className="bg-[#07091a]/88 backdrop-blur-md border-b border-cyan-500/25 px-4 sm:px-5 py-3 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <CuteAvatar
-            avatarId={state.me?.avatarId || getDeterministicAvatarId(state.me?.nickname || 'player')}
-            size={38}
-          />
+          <div className="p-0.5 rounded-full bg-gradient-to-tr from-cyan-400 to-fuchsia-500 shrink-0">
+            <CuteAvatar
+              avatarId={state.me?.avatarId || getDeterministicAvatarId(state.me?.nickname || 'player')}
+              size={38}
+            />
+          </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-xs text-slate-400">
-              <span className="font-mono font-bold text-slate-200">PIN {state.pin}</span>
+              <span className="font-mono font-bold text-cyan-300">PIN {state.pin}</span>
               <span aria-hidden="true">·</span>
               <span className="truncate">{state.quizTitle}</span>
             </div>
             <p className="text-sm font-bold text-white truncate mt-0.5">
               {state.me?.nickname || 'Peserta'}
-              {myTeam && <span className="text-slate-400 font-normal ml-2">· {myTeam.name}</span>}
+              {myTeam && <span className="text-fuchsia-300 font-normal ml-2">· {myTeam.name}</span>}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2.5 sm:gap-4 shrink-0">
-          <div className="text-right">
-            <p className="text-[11px] text-slate-400">Skor Anda</p>
-            <p className="font-mono text-base font-bold text-blue-400 tabular-nums">
+          <div className="px-3 py-1 rounded-xl bg-cyan-500/10 border border-cyan-400/30 text-right">
+            <p className="text-[10px] font-mono uppercase tracking-wider text-cyan-300">XP Score</p>
+            <p className="font-mono text-sm sm:text-base font-extrabold text-white tabular-nums">
               {(state.me?.score ?? 0).toLocaleString()}
             </p>
           </div>
@@ -435,7 +437,7 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
       {/* Main Arena Viewport */}
       <main className="flex-1 max-w-3xl w-full mx-auto px-5 py-8 flex flex-col justify-center">
         {state.status === 'waiting' && (
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center space-y-4">
+          <div className="qv-hud-card-glow rounded-3xl p-8 text-center space-y-4">
             <div className="flex justify-center pt-2">
               <CuteAvatar
                 avatarId={state.me?.avatarId || getDeterministicAvatarId(state.me?.nickname || 'player')}
@@ -534,10 +536,10 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
                       type="button"
                       disabled={state.status === 'paused' || Boolean(submittingId)}
                       onClick={() => handleSubmitOption(opt.id)}
-                      className={`p-5 rounded-xl text-left border transition-transform active:scale-[0.99] cursor-pointer disabled:opacity-50 flex items-center gap-4 ${
+                      className={`p-5 rounded-2xl text-left border transition-all active:scale-[0.98] cursor-pointer disabled:opacity-50 flex items-center gap-4 ${
                         state.answerStyle === 'color_shape'
-                          ? `${visual.bgClass} border-transparent text-white`
-                          : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-white'
+                          ? `${visual.bgClass} border-white/25 text-white shadow-lg`
+                          : 'qv-hud-card hover:border-cyan-400/70 hover:shadow-[0_0_24px_rgba(34,211,238,0.25)] text-white'
                       }`}
                     >
                       <span
@@ -637,7 +639,7 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
         )}
 
         {state.status === 'leaderboard' && (
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-7 space-y-6">
+          <div className="qv-hud-card-glow rounded-3xl p-7 space-y-6">
             <div className="text-center space-y-2">
               <Trophy className="w-9 h-9 text-amber-400 mx-auto" />
               <h2 className="font-display text-2xl font-bold">Klasemen Sementara</h2>

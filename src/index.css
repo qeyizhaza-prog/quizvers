@@ -316,6 +316,80 @@
   animation: qv-countdown-ring 0.78s ease-out forwards;
 }
 
+/* ==========================================
+   ARTISTIC GAMER / ESPORTS ARENA SKIN
+   ========================================== */
+@keyframes qv-aurora-float {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: translate3d(18px, -14px, 0) scale(1.08);
+    opacity: 0.8;
+  }
+}
+
+@keyframes qv-neon-pulse {
+  0%, 100% {
+    box-shadow: 0 0 18px rgba(34, 211, 238, 0.22), inset 0 0 12px rgba(168, 85, 247, 0.12);
+  }
+  50% {
+    box-shadow: 0 0 30px rgba(232, 121, 249, 0.34), inset 0 0 18px rgba(34, 211, 238, 0.18);
+  }
+}
+
+.qv-gamer-bg {
+  background-color: #060714;
+  background-image:
+    radial-gradient(circle at 15% 15%, rgba(139, 92, 246, 0.22), transparent 42%),
+    radial-gradient(circle at 85% 20%, rgba(34, 211, 238, 0.18), transparent 40%),
+    radial-gradient(circle at 50% 90%, rgba(236, 72, 153, 0.15), transparent 45%),
+    linear-gradient(rgba(56, 189, 248, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.045) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 44px 44px, 44px 44px;
+}
+
+.qv-hud-card {
+  background: linear-gradient(155deg, rgba(15, 20, 44, 0.88), rgba(9, 11, 28, 0.94));
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  box-shadow:
+    0 18px 45px rgba(2, 6, 23, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(14px);
+}
+
+.qv-hud-card-glow {
+  background: linear-gradient(155deg, rgba(17, 22, 52, 0.92), rgba(9, 11, 28, 0.96));
+  border: 1px solid rgba(34, 211, 238, 0.4);
+  animation: qv-neon-pulse 4.5s infinite ease-in-out;
+  backdrop-filter: blur(16px);
+}
+
+.qv-gamer-btn {
+  background: linear-gradient(135deg, #06b6d4 0%, #6366f1 52%, #ec4899 100%);
+  box-shadow: 0 8px 26px rgba(99, 102, 241, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+  transition: transform 0.15s ease, box-shadow 0.2s ease, filter 0.2s ease;
+}
+
+.qv-gamer-btn:hover:not(:disabled) {
+  filter: brightness(1.1);
+  box-shadow: 0 10px 34px rgba(236, 72, 153, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  transform: translateY(-1px);
+}
+
+.qv-gamer-btn:active:not(:disabled) {
+  transform: translateY(1px) scale(0.99);
+}
+
+.qv-neon-text {
+  text-shadow: 0 0 22px rgba(34, 211, 238, 0.45), 0 0 42px rgba(168, 85, 247, 0.25);
+}
+
+.qv-aurora-orb {
+  animation: qv-aurora-float 8s infinite ease-in-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after {
     animation-duration: 0.01ms !important;

@@ -102,8 +102,8 @@ export const QuestionWithMedia: React.FC<QuestionWithMediaProps> = ({
     surface === 'host'
       ? 'space-y-4'
       : surface === 'display'
-        ? 'bg-slate-900 border border-slate-800 rounded-2xl p-8 sm:p-10'
-        : 'bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8';
+        ? 'qv-hud-card-glow rounded-3xl p-8 sm:p-10'
+        : 'qv-hud-card-glow rounded-2xl p-6 sm:p-8';
 
   if (!shouldShowMedia) {
     return (

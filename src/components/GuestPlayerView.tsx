@@ -100,6 +100,7 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [remainingMs, setRemainingMs] = useState<number>(0);
   const [exited, setExited] = useState(false);
+  const [exitMessage, setExitMessage] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -135,8 +136,17 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
             res.state.stateVersion >= prev.stateVersion ? res.state : prev
           );
         })
-        .catch(() => {
-          if (!unmounted && !wsOpen && !realtimeConnected) setWsConnected(false);
+        .catch((err) => {
+          if (unmounted) return;
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.toLowerCase().includes('tidak valid') || msg.toLowerCase().includes('tidak ditemukan')) {
+            soundEngine.setBgm('none');
+            sessionStorage.removeItem('quizverse_guest_session');
+            setExitMessage('Sesi Anda telah direset atau dikeluarkan oleh Host.');
+            setExited(true);
+            return;
+          }
+          if (!wsOpen && !realtimeConnected) setWsConnected(false);
         });
     };
 
@@ -156,6 +166,13 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(evt.data);
+          if (msg.type === 'kicked') {
+            soundEngine.setBgm('none');
+            sessionStorage.removeItem('quizverse_guest_session');
+            setExitMessage(msg.message || 'Anda dikeluarkan dari sesi oleh Host.');
+            setExited(true);
+            return;
+          }
           if (msg.type === 'state' && msg.payload) {
             setState((prev) =>
               msg.payload.stateVersion >= prev.stateVersion ? msg.payload : prev
@@ -400,9 +417,12 @@ export const GuestPlayerView: React.FC<GuestPlayerViewProps> = ({
           <LogOut className="w-7 h-7 text-slate-300" />
         </div>
         <div className="space-y-1.5 max-w-sm">
-          <h1 className="font-display text-2xl font-bold">Anda Telah Keluar</h1>
+          <h1 className="font-display text-2xl font-bold">
+            {exitMessage ? 'Sesi Berakhir' : 'Anda Telah Keluar'}
+          </h1>
           <p className="text-sm text-slate-400">
-            Sesi sebelumnya sudah ditutup. Anda bisa menutup tab ini, scan QR Code baru, atau langsung masukkan PIN baru.
+            {exitMessage ||
+              'Sesi sebelumnya sudah ditutup. Anda bisa menutup tab ini, scan QR Code baru, atau langsung masukkan PIN baru.'}
           </p>
         </div>
         <button

@@ -961,6 +961,20 @@ export class GameEngine {
         `Replay sesi dengan PIN ${session.pin} (peserta dipertahankan, skor direset)`
       );
     } else {
+      // Notify & disconnect all active player sockets before clearing participants
+      for (const meta of Array.from(this.clients)) {
+        if (meta.sessionId === session.id && meta.channel === 'player') {
+          if (meta.ws.readyState === WebSocket.OPEN) {
+            meta.ws.send(
+              JSON.stringify({
+                type: 'kicked',
+                message: 'Sesi telah di-Replay & direset oleh Host. Silakan gabung ulang.',
+              })
+            );
+          }
+          meta.ws.close();
+        }
+      }
       session.participants = [];
       for (const t of store.db.participantTokens) {
         if (t.sessionId === session.id) {
@@ -969,15 +983,60 @@ export class GameEngine {
       }
       this.logEvent(
         session,
-        'GAME_RESET',
+        'GAME_REPLAY_RESET',
         'Host',
-        `Reset total sesi dengan PIN ${session.pin} (waiting room dikosongkan)`
+        `Replay & Reset sesi dengan PIN ${session.pin} (skor & seluruh peserta direset)`
       );
     }
 
     session.stateVersion += 1;
     store.save();
     this.broadcastAll(session);
+    return session;
+  }
+
+  /** Kick a specific participant from the session by ID */
+  kickParticipant(sessionId: string, hostId: string, participantId: string): GameSession {
+    const session = this.requireHostSession(sessionId, hostId);
+    const idx = session.participants.findIndex((p) => p.id === participantId);
+    if (idx === -1) {
+      throw new Error('Peserta tidak ditemukan di sesi ini.');
+    }
+    const [removed] = session.participants.splice(idx, 1);
+
+    // Remove answers submitted by kicked participant so stats & distribution stay accurate
+    session.answers = session.answers.filter((a) => a.participantId !== participantId);
+
+    // Revoke participant session tokens so they cannot auto-reconnect
+    for (const t of store.db.participantTokens) {
+      if (t.sessionId === session.id && t.participantId === participantId) {
+        t.revoked = true;
+      }
+    }
+
+    // Disconnect active player WebSocket(s) immediately
+    for (const meta of Array.from(this.clients)) {
+      if (
+        meta.sessionId === session.id &&
+        meta.channel === 'player' &&
+        meta.participantId === participantId
+      ) {
+        if (meta.ws.readyState === WebSocket.OPEN) {
+          meta.ws.send(
+            JSON.stringify({
+              type: 'kicked',
+              message: 'Anda telah dikeluarkan dari sesi oleh Host.',
+            })
+          );
+        }
+        meta.ws.close();
+      }
+    }
+
+    session.stateVersion += 1;
+    this.logEvent(session, 'PLAYER_KICKED', 'Host', `Mengeluarkan peserta "${removed.nickname}"`);
+    store.save();
+    this.broadcastChannels(session, ['host', 'display']);
     return session;
   }
 

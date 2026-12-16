@@ -13,8 +13,10 @@ import {
   Play,
   QrCode,
   RotateCcw,
+  Search,
   SkipForward,
   Trophy,
+  UserX,
   Users,
 } from 'lucide-react';
 import type {
@@ -136,6 +138,8 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
   const [teamNamesText, setTeamNamesText] = useState('Tim Merah, Tim Biru, Tim Emas, Tim Hijau');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [playerSearch, setPlayerSearch] = useState('');
+  const [kickingId, setKickingId] = useState<string | null>(null);
 
   // Countdown tick
   const [remainingSec, setRemainingSec] = useState<number>(0);
@@ -402,7 +406,7 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
     }
   };
 
-  const resetOrReplaySession = async (sessionId: string, keepParticipants: boolean) => {
+  const resetOrReplaySession = async (sessionId: string, keepParticipants = false) => {
     setError(null);
     try {
       const res = await apiFetch<{ state: LiveHostState }>(`/api/games/${sessionId}/reset`, {
@@ -410,9 +414,28 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
         body: JSON.stringify({ keepParticipants }),
       });
       setActiveState(res.state);
+      setPlayerSearch('');
       loadSessions();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mereset / replay sesi.');
+    }
+  };
+
+  const handleKickParticipant = async (participantId: string) => {
+    if (!activeState || kickingId) return;
+    setError(null);
+    setKickingId(participantId);
+    try {
+      const res = await apiFetch<{ state: LiveHostState }>(
+        `/api/games/${activeState.sessionId}/participants/${participantId}`,
+        { method: 'DELETE' }
+      );
+      setActiveState(res.state);
+      loadSessions();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Gagal mengeluarkan peserta.');
+    } finally {
+      setKickingId(null);
     }
   };
 
@@ -610,27 +633,16 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
                 Akhiri Sesi
               </button>
             )}
-            {activeState.status !== 'waiting' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => resetOrReplaySession(activeState.sessionId, true)}
-                  className="px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                  title="Ulangi kuis dari awal dengan PIN & peserta yang sama (skor direset ke 0)"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Replay (Reset Skor)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => resetOrReplaySession(activeState.sessionId, false)}
-                  className="px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                  title="Kosongkan peserta & skor, kembali ke Waiting Room dengan PIN & QR Code yang sama"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Reset Total (PIN Sama)
-                </button>
-              </>
+            {(activeState.status !== 'waiting' || activeState.participantCount > 0) && (
+              <button
+                type="button"
+                onClick={() => resetOrReplaySession(activeState.sessionId, false)}
+                className="px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                title="Replay sesi dari awal: reset skor, jawaban, dan kosongkan semua peserta (PIN & QR tetap sama)"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Replay (Reset Skor &amp; Player)
+              </button>
             )}
           </div>
 
@@ -908,39 +920,80 @@ export const LiveHostConsole: React.FC<LiveHostConsoleProps> = ({
           {/* Participants & Audit Events */}
           <div className="lg:col-span-5 space-y-6">
             <div className="bg-white border border-slate-200 rounded-xl p-6">
-              <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center justify-between mb-3">
                 <h3 className="font-display text-base font-bold text-slate-950 flex items-center gap-2">
                   <Users className="w-4 h-4 text-blue-600" />
                   Peserta ({activeState.connectedCount} aktif / {activeState.participantCount} total)
                 </h3>
               </div>
-              <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
-                {(activeState.participants || []).length === 0 ? (
-                  <p className="text-xs text-slate-500 py-4">Menunggu peserta masuk...</p>
-                ) : (
-                  (activeState.participants || []).map((p) => (
-                    <div key={p.id} className="py-2.5 flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-2.5">
-                        <CuteAvatar
-                          avatarId={p.avatarId || getDeterministicAvatarId(p.nickname)}
-                          size={28}
-                        />
-                        <div>
-                          <span className="font-semibold text-slate-900">{p.nickname}</span>
-                          {p.reconnectCount > 0 && (
-                            <span className="ml-2 text-blue-600 font-mono">
-                              (reconnect {p.reconnectCount}x)
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <span className={p.connected ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
-                        {p.connected ? 'Terhubung' : 'Terputus'}
-                      </span>
-                    </div>
-                  ))
-                )}
+
+              {/* Search Participant by Name to Kick */}
+              <div className="relative mb-3">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={playerSearch}
+                  onChange={(e) => setPlayerSearch(e.target.value)}
+                  placeholder="Cari nama peserta untuk kick..."
+                  className="w-full pl-8 pr-3 py-2 bg-slate-50 border border-slate-200 focus:border-blue-500 focus:bg-white focus:outline-none rounded-lg text-xs text-slate-900"
+                />
               </div>
+
+              {(() => {
+                const allParticipants = activeState.participants || [];
+                const query = playerSearch.trim().toLowerCase();
+                const filtered = query
+                  ? allParticipants.filter((p) => p.nickname.toLowerCase().includes(query))
+                  : allParticipants;
+
+                return (
+                  <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                    {allParticipants.length === 0 ? (
+                      <p className="text-xs text-slate-500 py-4">Menunggu peserta masuk...</p>
+                    ) : filtered.length === 0 ? (
+                      <p className="text-xs text-slate-500 py-4">
+                        Tidak ada peserta dengan nama &quot;{playerSearch}&quot;.
+                      </p>
+                    ) : (
+                      filtered.map((p) => (
+                        <div key={p.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <CuteAvatar
+                              avatarId={p.avatarId || getDeterministicAvatarId(p.nickname)}
+                              size={28}
+                            />
+                            <div className="min-w-0">
+                              <span className="font-semibold text-slate-900 truncate block">
+                                {p.nickname}
+                              </span>
+                              <span
+                                className={
+                                  p.connected
+                                    ? 'text-[11px] text-emerald-700 font-medium'
+                                    : 'text-[11px] text-amber-700 font-medium'
+                                }
+                              >
+                                {p.connected ? 'Terhubung' : 'Terputus'}
+                                {p.reconnectCount > 0 ? ` · reconnect ${p.reconnectCount}x` : ''}
+                              </span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={kickingId === p.id}
+                            onClick={() => handleKickParticipant(p.id)}
+                            title={`Kick ${p.nickname} dari sesi`}
+                            className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 hover:border-rose-600 disabled:opacity-50 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
+                          >
+                            <UserX className="w-3.5 h-3.5" />
+                            {kickingId === p.id ? '...' : 'Kick'}
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-6">

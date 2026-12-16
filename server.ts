@@ -1176,6 +1176,19 @@ export function createApiApp() {
     }
   });
 
+  app.delete('/api/games/:id/participants/:participantId', requireAuth, (req: AuthedRequest, res: Response) => {
+    try {
+      const session = gameEngine.kickParticipant(
+        req.params.id,
+        req.user!.id,
+        req.params.participantId
+      );
+      res.json({ state: gameEngine.buildSafeStatePayload(session, 'host') });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mengeluarkan peserta.' });
+    }
+  });
+
   app.patch('/api/games/:id/display-settings', requireAuth, (req: AuthedRequest, res: Response) => {
     try {
       const session = gameEngine.updateDisplaySettings(req.params.id, req.user!.id, req.body || {});
